@@ -519,7 +519,7 @@ ssh ubuntu 'bash ~/work/projects/rocalcloud/tools/ubuntu_verify.sh'   # 큰 변�
   - 실제 `sam init` 수준의 hello-world 템플릿(코드는 로컬 S3 zip)을 배포해 API 호출과 SQS 트리거가 동작해야 한다.
   - 모르는 속성은 실패해야 한다.
 
-## 34일차 (2026-12-28): CloudFormation 변경 세트·사용자 정의 리소스·드리프트
+## 34일차 (2026-12-28): CloudFormation 변경 세트·사용자 정의 리소스·드리프트 — ✅ 완료 (`5774655`): Create/Describe/List/Execute/DeleteChangeSet(교체 판정은 deploy와 동일 기준), 커스텀 자원(Lambda ServiceToken만·`/_cfn/response/{token}` 60초·x-rocalcloud 예외 사유 주석·Data→GetAtt·FAILED 롤백), DetectStackDrift·DescribeStackResourceDrifts(SQS·SNS·Lambda·DDB만 비교), cfn.rs 머리말 갱신, 단위/boto3(60/62)·두 모드 통과·컨테이너 0
 - **변경 세트:** `CreateChangeSet`(UPDATE·CREATE), `DescribeChangeSet`(Add·Modify·Remove, Replacement True/False — 11일차의 교체 표를 다시 쓴다), `ExecuteChangeSet`, `DeleteChangeSet`, `ListChangeSets`
 - **사용자 정의 리소스:** `Custom::X`·`AWS::CloudFormation::CustomResource`의 ServiceToken(Lambda만, SNS는 거부)
   - 응답 URL은 로컬 `/_cfn/response/{token}`이다. 이 POST는 토큰이 인증 수단이라 `x-rocalcloud` 예외로 두고, 그 이유를 주석에 적는다.
