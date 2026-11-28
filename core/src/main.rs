@@ -28,7 +28,7 @@ mod storage;
 use axum::response::IntoResponse;
 use axum::{
     body::{Body, Bytes},
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
     http::{HeaderMap, Method, Uri},
     response::{
         sse::{Event, Sse},
@@ -1281,6 +1281,16 @@ async fn admin_sql(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) -> Re
 }
 
 // Custom header forces a CORS preflight, so other websites can't wipe state with a blind POST.
+// Custom-resource responses: the CloudFormation request event's ResponseURL points here. Unlike the
+// other /_admin POST endpoints there is no x-rocalcloud check — the caller is a user-written Lambda
+// function that cannot know the admin header, and the unguessable one-time token in the URL is the
+// authentication itself. See cfn.rs "responses".
+async fn cfn_response(State(app): State<Arc<App>>, Path(token): Path<String>, body: Bytes) -> axum::http::StatusCode {
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    app.cfn.lock().unwrap().responses.lock().unwrap().insert(token, v);
+    axum::http::StatusCode::OK
+}
+
 async fn reset(State(app): State<Arc<App>>, h: HeaderMap) -> axum::http::StatusCode {
     if !h.contains_key("x-rocalcloud") {
         return axum::http::StatusCode::FORBIDDEN;
@@ -1578,6 +1588,7 @@ async fn serve() {
         .route("/_inspect/reports", get(inspect_reports))
         .route("/_inspect/report/{id}", get(inspect_report))
         .route("/_inspect/replay", post(inspect_replay))
+        .route("/_cfn/response/{token}", post(cfn_response))
         .route("/favicon.ico", get(|| async { axum::http::StatusCode::NO_CONTENT })) // keep browsers out of the S3 log
         .route("/_admin/state", get(state))
         .route("/_admin/config", get(get_config))

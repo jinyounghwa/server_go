@@ -4060,6 +4060,143 @@ def test_cfn_sam():
     s3.delete_bucket(Bucket=bucket)
 
 
+
+CR_FN = r"""
+import json, urllib.request
+def handler(event, ctx):
+    ok = event["ResourceProperties"].get("Token") != "fail"
+    body = json.dumps({"Status": "SUCCESS" if ok else "FAILED",
+        "Reason": "posted" if ok else "asked to fail",
+        "PhysicalResourceId": event.get("PhysicalResourceId") or ("cr-" + event["LogicalResourceId"]),
+        "StackId": event["StackId"], "RequestId": event["RequestId"],
+        "LogicalResourceId": event["LogicalResourceId"],
+        "Data": {"Token": event["ResourceProperties"].get("Token", "none"), "Kind": event["RequestType"]}}).encode()
+    urllib.request.urlopen(urllib.request.Request(event["ResponseURL"], data=body, method="POST")).read()
+    return {"posted": True}
+"""
+
+
+def test_cfn_changesets_custom_drift():
+    import urllib.request
+    cf, sqs, lam, iam = (boto3.client(n, **kw) for n in ("cloudformation", "sqs", "lambda", "iam"))
+    base = f"cs{run}"
+    role = iam.create_role(RoleName=f"crexec{run}", AssumeRolePolicyDocument=json.dumps({"Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    fn = f"crfn{run}"
+    lam.create_function(FunctionName=fn, Runtime="python3.12", Handler="index.handler", Role=role, Code={"ZipFile": zipped({"index.py": CR_FN})})
+    farn = lam.get_function(FunctionName=fn)["Configuration"]["FunctionArn"]
+
+    def wait(target, stack):
+        for _ in range(600):
+            st = cf.describe_stacks(StackName=stack)["Stacks"][0]
+            if not st["StackStatus"].endswith("_IN_PROGRESS"):
+                assert st["StackStatus"] == target, (st["StackStatus"], st.get("StackStatusReason"))
+                return st
+            time.sleep(0.1)
+        raise AssertionError("stack never settled")
+
+    # a custom resource answers through /_cfn/response/{token}; its Data is GetAtt-able
+    stack = f"{base}-a"
+    cf.create_stack(StackName=stack, TemplateBody=f"""
+Resources:
+  Q:
+    Type: AWS::SQS::Queue
+    Properties: {{VisibilityTimeout: 30}}
+  CR:
+    Type: Custom::Token
+    Properties: {{ServiceToken: {farn}, Token: t1}}
+Outputs:
+  Tok:
+    Value: !GetAtt CR.Token
+  Kind:
+    Value: !GetAtt CR.Kind
+  Queue:
+    Value: !Ref Q
+""")
+    st = wait("CREATE_COMPLETE", stack)
+    out = {o["OutputKey"]: o["OutputValue"] for o in st["Outputs"]}
+    assert out["Tok"] == "t1" and out["Kind"] == "Create", out
+    res = {r["LogicalResourceId"]: r for r in cf.list_stack_resources(StackName=stack)["StackResourceSummaries"]}
+    assert res["CR"]["PhysicalResourceId"].startswith("cr-CR"), res["CR"]
+
+    # change set: rename the queue (replace), keep a new one (add), drop the custom resource (remove)
+    upd = f"{base}-u1"
+    cf.create_change_set(StackName=stack, ChangeSetName=upd, ChangeSetType="UPDATE", TemplateBody=f"""
+Resources:
+  Q:
+    Type: AWS::SQS::Queue
+    Properties: {{VisibilityTimeout: 45}}
+  Q2:
+    Type: AWS::SQS::Queue
+""")
+    ch = cf.describe_change_set(StackName=stack, ChangeSetName=upd)
+    assert ch["ExecutionStatus"] == "AVAILABLE" and ch["Status"] == "CREATE_COMPLETE", ch
+    plan = {c["ResourceChange"]["LogicalResourceId"]: c["ResourceChange"] for c in ch["Changes"]}
+    assert plan["Q"]["Action"] == "Modify" and plan["Q"]["Replacement"] == "False", plan
+    assert plan["Q2"]["Action"] == "Add", plan
+    assert plan["CR"]["Action"] == "Remove", plan
+    cf.execute_change_set(StackName=stack, ChangeSetName=upd)
+    wait("UPDATE_COMPLETE", stack)
+    assert cf.describe_stacks(StackName=stack)["Stacks"][0]["Outputs"] == []
+    attrs = sqs.get_queue_attributes(QueueUrl=out["Queue"], AttributeNames=["VisibilityTimeout"])["Attributes"]
+    assert attrs["VisibilityTimeout"] == "45", attrs
+    assert cf.describe_change_set(StackName=stack, ChangeSetName=upd)["ExecutionStatus"] == "EXECUTED"
+
+    # an empty change set is UNAVAILABLE and cannot be executed
+    cf.create_change_set(StackName=stack, ChangeSetName=f"{base}-u2", ChangeSetType="UPDATE", UsePreviousTemplate=True)
+    assert cf.describe_change_set(StackName=stack, ChangeSetName=f"{base}-u2")["ExecutionStatus"] == "UNAVAILABLE"
+    assert code(cf.execute_change_set, StackName=stack, ChangeSetName=f"{base}-u2") == "ValidationError"
+    cf.delete_change_set(StackName=stack, ChangeSetName=f"{base}-u2")
+    assert code(cf.describe_change_set, StackName=stack, ChangeSetName=f"{base}-u2") == "ChangeSetNotFoundException"
+    assert not [s for s in cf.list_change_sets(StackName=stack)["Summaries"] if s["ChangeSetName"] == f"{base}-u2"]
+
+    # a CREATE-type change set stages a brand-new stack, then executes it
+    fresh = f"{base}-fresh"
+    cf.create_change_set(StackName=fresh, ChangeSetName="init", ChangeSetType="CREATE", TemplateBody="""
+Resources:
+  F:
+    Type: AWS::SNS::Topic
+""")
+    ch2 = cf.describe_change_set(StackName=fresh, ChangeSetName="init")
+    assert ch2["Changes"][0]["ResourceChange"]["Action"] == "Add", ch2
+    cf.execute_change_set(StackName=fresh, ChangeSetName="init")
+    wait("CREATE_COMPLETE", fresh)
+    cf.delete_stack(StackName=fresh)
+
+    # drift: touching the queue outside CloudFormation shows up as DRIFTED
+    sqs.set_queue_attributes(QueueUrl=out["Queue"], Attributes={"VisibilityTimeout": "99"})
+    cf.detect_stack_drift(StackName=stack)
+    drifts = None
+    for _ in range(100):
+        try:
+            drifts = cf.describe_stack_resource_drifts(StackName=stack)["StackResourceDrifts"]
+            break
+        except ClientError:
+            time.sleep(0.1)
+    assert drifts, "drift detection never finished"
+    by = {d["LogicalResourceId"]: d for d in drifts}
+    assert by["Q"]["StackResourceDriftStatus"] == "DRIFTED", by["Q"]
+    assert any(d["PropertyPath"] == "/Properties/VisibilityTimeout" and d["ActualValue"] == "99"
+               for d in by["Q"]["PropertyDifferences"]), by["Q"]["PropertyDifferences"]
+    assert by["Q2"]["StackResourceDriftStatus"] == "IN_SYNC", by["Q2"]
+
+    # a custom resource that answers FAILED fails the stack (rollback) with the reason
+    bad = f"{base}-bad"
+    cf.create_stack(StackName=bad, TemplateBody=f"""
+Resources:
+  B:
+    Type: AWS::CloudFormation::CustomResource
+    Properties: {{ServiceToken: {farn}, Token: fail}}
+""")
+    st = wait("ROLLBACK_COMPLETE", bad)
+    assert "Custom resource B failed: asked to fail" in st["StackStatusReason"], st["StackStatusReason"]
+    cf.delete_stack(StackName=bad)
+
+    cf.delete_stack(StackName=stack)
+    lam.delete_function(FunctionName=fn)
+    iam.delete_role(RoleName=f"crexec{run}")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -2,7 +2,11 @@
 // functions, dependency ordering, outputs, create/update/delete with rollback. Resources are created by calling the
 // emulator's own services.
 // Nested stacks (AWS::CloudFormation::Stack) read TemplateURL from this emulator's S3 only and deploy depth-first.
-// ponytail: no change sets, macros/transforms (SAM), custom resources or drift.
+// SAM templates (AWS::Serverless-2016-10-31) expand before anything else sees them (see sam_transform).
+// Change sets (CREATE/UPDATE), custom resources (Lambda ServiceToken; the function answers at
+// /_cfn/response/{token} within 60s) and drift detection (SQS/SNS/Lambda/DDB) sit on top of that.
+// ponytail: a change-set property diff is not previewed in Details, custom resources never receive an Update
+// request (a property change replaces the resource), drift compares only what the service can report back.
 use crate::{err, ApiErr, App, ACCOUNT, REGION};
 use axum::http::{HeaderMap, Method, Uri};
 use serde_json::{json, Map, Value};
@@ -33,16 +37,37 @@ struct Stack {
     parent: Option<String>, // nested stacks: ParentId / RootId (stack ids) and nesting depth
     root: Option<String>,
     depth: u8,
+    change_sets: Vec<ChangeSet>,
+    drifts: Option<Vec<Value>>, // last DetectStackDrift result (None: never detected)
+}
+
+struct ChangeSet {
+    id: String,
+    name: String,
+    status: String,    // CREATE_COMPLETE | FAILED
+    reason: String,
+    execution: String, // AVAILABLE | UNAVAILABLE (no changes) | EXECUTED
+    template: String,
+    params: Vec<(String, String)>,
+    ty: String,        // CREATE | UPDATE
+    changes: Vec<Value>,
+    created: String,
 }
 
 #[derive(Default)]
 pub struct Cfn {
     stacks: BTreeMap<String, Stack>,
+    /// Custom-resource responses keyed by the one-time token embedded in ResponseURL. The route
+    /// /_cfn/response/{token} (main.rs) fills this. That route deliberately skips the x-rocalcloud
+    /// admin-header check: the caller is a user-written Lambda function that cannot know the admin
+    /// header, and the unguessable single-use token in the URL is itself the authentication.
+    pub responses: std::sync::Mutex<HashMap<String, Value>>,
 }
 
 pub enum Job {
     Deploy(String, bool), // stack name, is update
     Delete(String),
+    Drift(String), // stack name: compute and store drift results
 }
 
 // ---------- template parsing ----------
@@ -819,7 +844,8 @@ fn nested_create<'a>(app: &'a Arc<App>, parent: &'a str, logical: &'a str, p: &'
             }
             let id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:stack/{child}/{}", *REGION, uuid::Uuid::new_v4());
             c.stacks.insert(child.clone(), Stack { id: id.clone(), status: "CREATE_IN_PROGRESS".into(), reason: String::new(), created: chrono::Utc::now().to_rfc3339(),
-                template: body, params, outputs: vec![], exports: vec![], resources: vec![], events: vec![], parent: Some(pid), root: Some(root), depth });
+                template: body, params, outputs: vec![], exports: vec![], resources: vec![], events: vec![], parent: Some(pid), root: Some(root), depth,
+                change_sets: vec![], drifts: None });
             id
         };
         deploy(app, &child, false).await;
@@ -1014,6 +1040,21 @@ async fn create(app: &Arc<App>, stack: &str, logical: &str, ty: &str, p: &Value)
             let a = s(&r["LayerVersionArn"]);
             (a.clone(), attrs(vec![("LayerVersionArn", a.into())]))
         }
+        // Custom resources: Lambda ServiceToken only; the verdict is the POSTed response.
+        t if t.starts_with("Custom::") || t == "AWS::CloudFormation::CustomResource" => {
+            let fname = cr_fn_name(&s(&p["ServiceToken"]))?;
+            let rid = uuid::Uuid::new_v4().to_string();
+            let default_phys = format!("{stack}-{logical}-{}", &rid[..8]);
+            let event = json!({"RequestType": "Create", "StackId": cr_stack_id(app, stack), "LogicalResourceId": logical,
+                "ResourceType": ty, "ResourceProperties": p}); // AWS: no PhysicalResourceId on Create
+            let r = custom_resource(app, &fname, event, &rid).await
+                .map_err(|e| format!("Custom resource {logical}: {e}"))?;
+            if r["Status"].as_str() != Some("SUCCESS") {
+                return Err(format!("Custom resource {logical} failed: {}", text(&r["Reason"])));
+            }
+            let phys = r["PhysicalResourceId"].as_str().map(String::from).unwrap_or(default_phys);
+            (phys, r["Data"].as_object().cloned().unwrap_or_default())
+        }
         // HTTP API (V2) SAM target types; the control plane is called in-process.
         "AWS::ApiGatewayV2::Api" => {
             let n = name("Name", 64, false);
@@ -1119,6 +1160,20 @@ async fn delete(app: &Arc<App>, r: &Res) -> Result<(), String> {
     let p = &r.phys;
     match r.ty.as_str() {
         "AWS::CloudFormation::Stack" => nested_delete(app, p).await,
+        t if t.starts_with("Custom::") || t == "AWS::CloudFormation::CustomResource" => {
+            // A property change replaces custom resources (no Update request), so Delete is the only
+            // follow-up the function sees. ponytail: a failed delete leaves the resource behind like AWS.
+            let fname = cr_fn_name(&s(&r.props["ServiceToken"]))?;
+            let rid = uuid::Uuid::new_v4().to_string();
+            let event = json!({"RequestType": "Delete", "LogicalResourceId": r.logical, "PhysicalResourceId": p,
+                "ResourceType": r.ty, "ResourceProperties": r.props});
+            let resp = custom_resource(app, &fname, event, &rid).await
+                .map_err(|e| format!("Custom resource {}: {e}", r.logical))?;
+            if resp["Status"].as_str() != Some("SUCCESS") {
+                return Err(format!("Custom resource {} failed: {}", r.logical, text(&resp["Reason"])));
+            }
+            Ok(())
+        }
         "AWS::ApiGatewayV2::Api" => api(app.apigw.lock().unwrap().handle("DELETE", &format!("apis/{p}"), &json!({}))).map(drop),
         "AWS::ApiGatewayV2::Integration" | "AWS::ApiGatewayV2::Route" => {
             let api_id = s(&r.attrs["ApiId"]);
@@ -1210,6 +1265,186 @@ fn set_status(app: &App, stack: &str, status: &str, reason: &str) {
 
 // Properties each resource type can update in place (same physical id); anything else replaces.
 // ponytail: DynamoDB billing-mode/GSI changes and S3 property changes still replace.
+// ---------- change sets ----------
+
+// The Add/Modify/Remove plan an update (or ExecuteChangeSet) would run, computed exactly the way
+// deploy() compares properties: unchanged -> nothing, in-place keys -> Modify/Replacement False,
+// anything else -> Modify/Replacement True.
+fn change_plan(c: &Cfn, stack: &str, template: &str, params: &[(String, String)]) -> Result<Vec<Value>, String> {
+    let old: Vec<Res> = c.stacks.get(stack).map(|s| s.resources.clone()).unwrap_or_default();
+    let t = parse_sam(template).map_err(|e| e.msg)?;
+    let imports: HashMap<String, String> = c.stacks.values().flat_map(|s| s.exports.iter().map(|(_, n, v)| (n.clone(), v.clone()))).collect();
+    let mut ctx = Ctx { t: &t, stack: stack.into(), stack_id: String::new(), params: HashMap::new(), res: HashMap::new(), conds: HashMap::new(), imports };
+    for (k, def) in t["Parameters"].as_object().into_iter().flatten() {
+        let v = params.iter().find(|(p, _)| p == k).map(|(_, v)| v.clone())
+            .or_else(|| def["Default"].as_str().map(String::from))
+            .ok_or_else(|| format!("Parameters: [{k}] must have values"))?;
+        ctx.params.insert(k.clone(), v.into());
+    }
+    for (k, cond) in t["Conditions"].as_object().into_iter().flatten() {
+        ctx.conds.insert(k.clone(), ctx.cond(cond)?);
+    }
+    for r in &old {
+        ctx.res.insert(r.logical.clone(), (r.phys.clone(), r.attrs.clone()));
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = vec![];
+    for logical in order(&t)? {
+        let def = &t["Resources"][&logical];
+        if def["Condition"].as_str().is_some_and(|c| !ctx.conds.get(c).copied().unwrap_or(true)) {
+            continue;
+        }
+        seen.insert(logical.clone());
+        let ty = def["Type"].as_str().unwrap_or("").to_string();
+        let props = ctx.resolve(&def["Properties"])?;
+        match old.iter().find(|r| r.logical == logical) {
+            None => out.push(change_res("Add", &logical, &ty, None, None)),
+            Some(o) if o.ty == ty && o.props == props => {}
+            Some(o) if o.ty == ty && in_place_change(&ty, &o.props, &props) => {
+                out.push(change_res("Modify", &logical, &ty, Some(&o.phys), Some(false)));
+            }
+            Some(o) => out.push(change_res("Modify", &logical, &ty, Some(&o.phys), Some(true))),
+        }
+    }
+    for o in &old {
+        if !seen.contains(&o.logical) {
+            out.push(change_res("Remove", &o.logical, &o.ty, Some(&o.phys), None));
+        }
+    }
+    Ok(out)
+}
+
+fn change_res(action: &str, logical: &str, ty: &str, phys: Option<&str>, replace: Option<bool>) -> Value {
+    let mut rc = json!({"Action": action, "LogicalResourceId": logical, "ResourceType": ty});
+    if let Some(p) = phys {
+        rc["PhysicalResourceId"] = p.into();
+    }
+    if action == "Modify" {
+        rc["Replacement"] = if replace == Some(true) { "True" } else { "False" }.into();
+        rc["Scope"] = json!(["Properties"]);
+    }
+    json!({"Type": "Resource", "ResourceChange": rc})
+}
+
+// ---------- custom resources ----------
+
+// Send the request event and wait (60s) for the function to POST /_cfn/response/{token}.
+async fn custom_resource(app: &Arc<App>, fname: &str, mut event: Value, rid: &str) -> Result<Value, String> {
+    event["ResponseURL"] = json!(format!("{}/_cfn/response/{rid}", crate::endpoint()));
+    event["RequestId"] = json!(uuid::Uuid::new_v4().to_string());
+    // A function error here is not fatal: the verdict is the response (or its absence).
+    let _ = lambda_call(app, "Invoke", &format!("/functions/{fname}/invocations"), event).await;
+    for _ in 0..120 {
+        let got = { app.cfn.lock().unwrap().responses.lock().unwrap().get(rid).cloned() };
+        if let Some(v) = got {
+            app.cfn.lock().unwrap().responses.lock().unwrap().remove(rid);
+            return Ok(v);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    Err("no response within 60s".into())
+}
+
+fn cr_fn_name(token: &str) -> Result<String, String> {
+    if token.starts_with("arn:aws:sns:") {
+        return Err("custom resources support only Lambda ServiceTokens locally (SNS is refused)".into());
+    }
+    if !token.starts_with("arn:aws:lambda:") {
+        return Err(format!("ServiceToken {token} is not a Lambda function ARN"));
+    }
+    Ok(crate::lambda::name_of(token))
+}
+
+fn cr_stack_id(app: &Arc<App>, stack: &str) -> String {
+    app.cfn.lock().unwrap().stacks.get(stack).map(|s| s.id.clone()).unwrap_or_default()
+}
+
+// ---------- drift ----------
+
+fn diff_kv(diffs: &mut Vec<Value>, key: &str, expect: &Value, got: &Value) {
+    if text(expect) != text(got) {
+        diffs.push(json!({"PropertyPath": format!("/Properties/{key}"), "ExpectedValue": text(expect),
+            "ActualValue": text(got), "DifferenceType": "NOT_EQUAL"}));
+    }
+}
+
+// One resource's drift: template properties vs what the service reports now.
+// ponytail: only properties the service hands back are compared (SQS attributes, SNS DisplayName,
+// Lambda config, DDB throughput/billing); other resource types report NOT_CHECKED.
+async fn drift_of(app: &Arc<App>, r: &Res) -> Value {
+    let props = &r.props;
+    let mut diffs: Vec<Value> = vec![];
+    let mut actual = Value::Null;
+    let status = match r.ty.as_str() {
+        "AWS::SQS::Queue" => {
+            actual = crate::sqs::handle(app, "GetQueueAttributes", json!({"QueueUrl": r.phys, "AttributeNames": ["All"]}).to_string().as_bytes(), "local").await
+                .map(|v| v["Attributes"].clone()).unwrap_or(Value::Null);
+            for (k, v) in props.as_object().into_iter().flatten() {
+                if k != "QueueName" && k != "Tags" && k != "FifoQueue" {
+                    diff_kv(&mut diffs, k, v, &actual[k]);
+                }
+            }
+            if diffs.is_empty() { "IN_SYNC" } else { "DRIFTED" }
+        }
+        "AWS::SNS::Topic" => {
+            let resp = app.sns.lock().unwrap().handle(&q(&[("Action", "GetTopicAttributes".into()), ("TopicArn", r.phys.clone())]))
+                .map(|(v, _)| v).map_err(|e| e.msg).unwrap_or(json!({}));
+            actual = resp["Attributes"]["__entries"].clone();
+            for (k, v) in props.as_object().into_iter().flatten() {
+                if k != "TopicName" && k != "Tags" && k != "Subscription" {
+                    diff_kv(&mut diffs, k, v, &actual[k]);
+                }
+            }
+            if diffs.is_empty() { "IN_SYNC" } else { "DRIFTED" }
+        }
+        "AWS::Lambda::Function" => {
+            let cfg = lambda_call(app, "GetFunctionConfiguration", &format!("/functions/{}", r.phys), json!({})).await.unwrap_or(json!({}));
+            let mut a = Map::new();
+            for k in ["Timeout", "MemorySize", "Description", "Runtime", "Handler", "Environment"] {
+                if !props[k].is_null() {
+                    a.insert(k.into(), cfg[k].clone());
+                }
+            }
+            actual = Value::Object(a.clone());
+            for (k, _) in a {
+                diff_kv(&mut diffs, &k, &props[&k], &actual[&k]);
+            }
+            if diffs.is_empty() { "IN_SYNC" } else { "DRIFTED" }
+        }
+        "AWS::DynamoDB::Table" => {
+            let d = crate::ddb::handle(app, "DescribeTable", json!({"TableName": r.phys}).to_string().as_bytes())
+                .map(|v| v["Table"].clone()).unwrap_or(Value::Null);
+            let mut a = Map::new();
+            if !props["ProvisionedThroughput"].is_null() {
+                a.insert("ProvisionedThroughput".into(), d["ProvisionedThroughput"].clone());
+            }
+            if !props["BillingMode"].is_null() {
+                a.insert("BillingMode".into(), d["BillingModeSummary"]["BillingMode"].clone());
+            }
+            actual = Value::Object(a.clone());
+            for (k, _) in &a {
+                diff_kv(&mut diffs, k, &props[k], &actual[k]);
+            }
+            if diffs.is_empty() { "IN_SYNC" } else { "DRIFTED" }
+        }
+        _ => "NOT_CHECKED",
+    };
+    json!({"LogicalResourceId": r.logical, "PhysicalResourceId": r.phys, "ResourceType": r.ty,
+        "StackResourceDriftStatus": status, "PropertyDifferences": diffs,
+        "ExpectedProperties": Value::Object(props.as_object().cloned().unwrap_or_default()), "ActualProperties": actual})
+}
+
+async fn detect_drift(app: &Arc<App>, name: &str) {
+    let resources: Vec<Res> = app.cfn.lock().unwrap().stacks.get(name).map(|s| s.resources.clone()).unwrap_or_default();
+    let mut out = vec![];
+    for r in &resources {
+        out.push(drift_of(app, r).await);
+    }
+    if let Some(s) = app.cfn.lock().unwrap().stacks.get_mut(name) {
+        s.drifts = Some(out);
+    }
+}
+
 fn in_place_keys(ty: &str) -> &'static [&'static str] {
     match ty {
         "AWS::SQS::Queue" => &["VisibilityTimeout", "DelaySeconds", "MaximumMessageSize", "MessageRetentionPeriod", "ReceiveMessageWaitTimeSeconds"],
@@ -1423,6 +1658,7 @@ pub async fn run(app: Arc<App>, job: Job) {
     match job {
         Job::Deploy(name, update) => deploy(&app, &name, update).await,
         Job::Delete(name) => destroy(&app, &name).await,
+        Job::Drift(name) => detect_drift(&app, &name).await,
     }
 }
 
@@ -1462,7 +1698,8 @@ impl Cfn {
                 order(&t).map_err(|e| err("ValidationError", e))?;
                 let id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:stack/{n}/{}", *REGION, uuid::Uuid::new_v4());
                 self.stacks.insert(n.clone(), Stack { id: id.clone(), status: "CREATE_IN_PROGRESS".into(), reason: String::new(), created: chrono::Utc::now().to_rfc3339(),
-                    template: body, params: params(), outputs: vec![], exports: vec![], resources: vec![], events: vec![], parent: None, root: None, depth: 0 });
+                    template: body, params: params(), outputs: vec![], exports: vec![], resources: vec![], events: vec![], parent: None, root: None, depth: 0,
+                    change_sets: vec![], drifts: None });
                 (json!({ "StackId": id }), Some(Job::Deploy(n, false)))
             }
             "UpdateStack" => {
@@ -1546,6 +1783,113 @@ impl Cfn {
                     .map(|(k, d)| json!({"ParameterKey": k, "DefaultValue": d["Default"].as_str(), "NoEcho": d["NoEcho"] == true, "Description": d["Description"]})).collect();
                 (json!({"Parameters": ps, "Description": t["Description"]}), None)
             }
+            "CreateChangeSet" => {
+                let n = p("StackName")?;
+                let name = p("ChangeSetName")?;
+                let ty = qs.get("ChangeSetType").cloned().unwrap_or_default();
+                if !matches!(ty.as_str(), "CREATE" | "UPDATE") {
+                    return Err(err("ValidationError", "ChangeSetType must be CREATE or UPDATE"));
+                }
+                let (template, params, stack_id, changes) = if ty == "CREATE" {
+                    if self.stacks.contains_key(&n) {
+                        return Err(err("AlreadyExistsException", format!("Stack [{n}] already exists")));
+                    }
+                    let body = p("TemplateBody").map_err(|_| err("ValidationError", "TemplateBody is required (TemplateURL is not supported locally)"))?;
+                    let t = parse_sam(&body)?;
+                    order(&t).map_err(|e| err("ValidationError", e))?;
+                    let ps = params();
+                    let changes: Vec<Value> = t["Resources"].as_object().into_iter().flatten()
+                        .map(|(k, d)| change_res("Add", k, d["Type"].as_str().unwrap_or(""), None, None)).collect();
+                    let id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:stack/{n}/{}", *REGION, uuid::Uuid::new_v4());
+                    self.stacks.insert(n.clone(), Stack { id: id.clone(), status: "REVIEW_IN_PROGRESS".into(), reason: String::new(),
+                        created: chrono::Utc::now().to_rfc3339(), template: body.clone(), params: ps.clone(), outputs: vec![],
+                        exports: vec![], resources: vec![], events: vec![], parent: None, root: None, depth: 0,
+                        change_sets: vec![], drifts: None });
+                    (body, ps, id, changes)
+                } else {
+                    let (n, s) = self.find(&n)?;
+                    if s.status.ends_with("_IN_PROGRESS") {
+                        return Err(err("ValidationError", format!("Stack:{} is in {} state and can not be updated.", s.id, s.status)));
+                    }
+                    let body = if qs.get("UsePreviousTemplate").is_some_and(|v| v == "true") { s.template.clone() } else { p("TemplateBody")? };
+                    parse_sam(&body)?;
+                    let mut new_params = params();
+                    for (k, v) in &mut new_params {
+                        if qs.iter().any(|(qk, qv)| qk.ends_with("UsePreviousValue") && qv == "true" && qs.get(&qk.replace("UsePreviousValue", "ParameterKey")) == Some(k)) {
+                            *v = s.params.iter().find(|(o, _)| o == k).map(|(_, x)| x.clone()).unwrap_or_default();
+                        }
+                    }
+                    let changes = change_plan(self, &n, &body, &new_params).map_err(|e| err("ValidationError", e))?;
+                    let id = s.id.clone();
+                    (body, new_params, id, changes)
+                };
+                let cs_id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:changeSet/{name}/{}", *REGION, uuid::Uuid::new_v4());
+                let cs = ChangeSet { id: cs_id.clone(), name: name.clone(), status: "CREATE_COMPLETE".into(), reason: "Change set created".into(),
+                    execution: if changes.is_empty() { "UNAVAILABLE".into() } else { "AVAILABLE".into() },
+                    template, params, ty, changes, created: chrono::Utc::now().to_rfc3339() };
+                let st = self.stacks.get_mut(&n).ok_or_else(|| err("ValidationError", format!("Stack with name {n} does not exist")))?;
+                if st.change_sets.iter().any(|c| c.name == name) {
+                    return Err(err("ValidationError", format!("ChangeSet [{name}] already exists")));
+                }
+                st.change_sets.push(cs);
+                (json!({"Id": cs_id, "StackId": stack_id}), None)
+            }
+            "DescribeChangeSet" => {
+                let (n, s) = self.find(&p("StackName")?)?;
+                let name = p("ChangeSetName")?;
+                let cs = s.change_sets.iter().find(|c| c.name == name || c.id == name)
+                    .ok_or_else(|| err("ChangeSetNotFoundException", format!("ChangeSet [{name}] does not exist")))?;
+                (json!({"ChangeSetId": cs.id, "ChangeSetName": cs.name, "StackId": s.id, "StackName": n, "ExecutionStatus": cs.execution,
+                    "Status": cs.status, "StatusReason": cs.reason, "Changes": cs.changes, "CreationTime": cs.created}), None)
+            }
+            "ListChangeSets" => {
+                let (n, s) = self.find(&p("StackName")?)?;
+                let list: Vec<Value> = s.change_sets.iter().map(|cs| json!({"ChangeSetId": cs.id, "ChangeSetName": cs.name, "StackId": s.id,
+                    "StackName": n, "ExecutionStatus": cs.execution, "Status": cs.status, "StatusReason": cs.reason, "CreationTime": cs.created})).collect();
+                (json!({"Summaries": list}), None)
+            }
+            "ExecuteChangeSet" => {
+                let (n, s) = self.find(&p("StackName")?)?;
+                if s.status != "REVIEW_IN_PROGRESS" && s.status.ends_with("_IN_PROGRESS") {
+                    return Err(err("ValidationError", format!("Stack:{} is in {} state and can not be updated.", s.id, s.status)));
+                }
+                let name = p("ChangeSetName")?;
+                let idx = s.change_sets.iter().position(|c| c.name == name || c.id == name)
+                    .ok_or_else(|| err("ChangeSetNotFoundException", format!("ChangeSet [{name}] does not exist")))?;
+                let st = self.stacks.get_mut(&n).unwrap();
+                let (update, body, ps) = { let cs = &st.change_sets[idx]; (cs.ty == "UPDATE", cs.template.clone(), cs.params.clone()) };
+                let available = st.change_sets[idx].execution == "AVAILABLE";
+                if !available {
+                    return Err(err("ValidationError", format!("Change set [{}] is in [{}] state and cannot be executed", name, st.change_sets[idx].execution)));
+                }
+                st.change_sets[idx].execution = "EXECUTED".into();
+                st.template = body;
+                st.params = ps;
+                let id = st.id.clone();
+                st.status = if update { "UPDATE_IN_PROGRESS".into() } else { "CREATE_IN_PROGRESS".into() };
+                (json!({"StackId": id}), Some(Job::Deploy(n.clone(), update)))
+            }
+            "DeleteChangeSet" => {
+                let (n, _) = self.find(&p("StackName")?)?;
+                let name = p("ChangeSetName")?;
+                let st = self.stacks.get_mut(&n).unwrap();
+                st.change_sets.retain(|c| c.name != name && c.id != name);
+                (json!({}), None)
+            }
+            "DetectStackDrift" => {
+                let (n, s) = self.find(&p("StackName")?)?;
+                if s.status.ends_with("_IN_PROGRESS") {
+                    return Err(err("ValidationError", format!("Stack:{} is in {} state and can not be updated.", s.id, s.status)));
+                }
+                (json!({"StackDriftId": format!("arn:aws:cloudformation:{}:{ACCOUNT}:stack/{n}/drift/{}", *REGION, uuid::Uuid::new_v4()),
+                    "StackDriftStatus": "DETECTION_IN_PROGRESS"}), Some(Job::Drift(n)))
+            }
+            "DescribeStackResourceDrifts" => {
+                let (n, s) = self.find(&p("StackName")?)?;
+                let d = s.drifts.clone()
+                    .ok_or_else(|| err("ValidationError", format!("Stack {n} has no drift detection results; call DetectStackDrift first")))?;
+                (json!({"StackResourceDrifts": d}), None)
+            }
             a => return Err(err("InvalidAction", format!("{a} is not supported yet"))),
         })
     }
@@ -1577,6 +1921,42 @@ impl Cfn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_set_plan_add_modify_remove() {
+        let mut c = Cfn::default();
+        c.stacks.insert("s".into(), Stack { id: "arn:s".into(), status: "CREATE_COMPLETE".into(), reason: String::new(),
+            created: String::new(), template: "old".into(), params: vec![], outputs: vec![], exports: vec![],
+            resources: vec![
+                Res { logical: "Q".into(), ty: "AWS::SQS::Queue".into(), phys: "u".into(), attrs: Map::new(),
+                    props: json!({"VisibilityTimeout": 30}), status: "CREATE_COMPLETE".into() },
+                Res { logical: "Keep".into(), ty: "AWS::SNS::Topic".into(), phys: "a".into(), attrs: Map::new(),
+                    props: json!({"DisplayName": "d"}), status: "CREATE_COMPLETE".into() },
+                Res { logical: "Gone".into(), ty: "AWS::SQS::Queue".into(), phys: "u2".into(), attrs: Map::new(),
+                    props: json!({}), status: "CREATE_COMPLETE".into() },
+            ], events: vec![], parent: None, root: None, depth: 0, change_sets: vec![], drifts: None });
+        // Q: QueueName changed -> replacement; Keep: in-place DisplayName; New: added; Gone: removed.
+        let body = "Resources:\n  Q:\n    Type: AWS::SQS::Queue\n    Properties: {QueueName: q2, VisibilityTimeout: 30}\n  Keep:\n    Type: AWS::SNS::Topic\n    Properties: {DisplayName: d2}\n  New:\n    Type: AWS::SQS::Queue\n";
+        let plan = change_plan(&c, "s", body, &[]).unwrap();
+        let find = |l: &str| plan.iter().find(|ch| ch["ResourceChange"]["LogicalResourceId"] == l).cloned().unwrap();
+        assert_eq!(find("Q")["ResourceChange"]["Action"], "Modify");
+        assert_eq!(find("Q")["ResourceChange"]["Replacement"], "True");
+        assert_eq!(find("Keep")["ResourceChange"]["Action"], "Modify");
+        assert_eq!(find("Keep")["ResourceChange"]["Replacement"], "False");
+        assert_eq!(find("New")["ResourceChange"]["Action"], "Add");
+        assert!(find("New")["ResourceChange"].get("Replacement").is_none());
+        assert_eq!(find("Gone")["ResourceChange"]["Action"], "Remove");
+        assert!(plan.iter().all(|ch| ch["ResourceChange"]["LogicalResourceId"] != "Same"));
+        // identical template -> empty plan
+        let same = "Resources:\n  Q:\n    Type: AWS::SQS::Queue\n    Properties: {VisibilityTimeout: 30}\n";
+        let mut c2 = Cfn::default();
+        c2.stacks.insert("s".into(), Stack { id: "a".into(), status: "CREATE_COMPLETE".into(), reason: String::new(), created: String::new(),
+            template: "x".into(), params: vec![], outputs: vec![], exports: vec![],
+            resources: vec![Res { logical: "Q".into(), ty: "AWS::SQS::Queue".into(), phys: "u".into(), attrs: Map::new(),
+                props: json!({"VisibilityTimeout": 30}), status: "CREATE_COMPLETE".into() }],
+            events: vec![], parent: None, root: None, depth: 0, change_sets: vec![], drifts: None });
+        assert!(change_plan(&c2, "s", same, &[]).unwrap().is_empty());
+    }
 
     #[test]
     fn sam_transform_expands_function_and_events() {
