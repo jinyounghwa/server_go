@@ -74,6 +74,11 @@ pub struct Mapping {
     retries: i64,          // Kinesis MaximumRetryAttempts (-1 = until it succeeds)
     bisect: bool,          // Kinesis BisectBatchOnFunctionError
     fail_dest: Option<String>, // Kinesis DestinationConfig.OnFailure.Arn (SQS or SNS)
+    filter: Option<Value>, // FilterCriteria (EventBridge pattern syntax, matched per record)
+    window: u64,           // MaximumBatchingWindowInSeconds
+    report: bool,          // FunctionResponseTypes includes ReportBatchItemFailures
+    tumble: Option<u64>,   // Kinesis TumblingWindowInSeconds
+    par: u64,              // Kinesis ParallelizationFactor
 }
 
 #[derive(Default)]
@@ -190,12 +195,23 @@ fn modified_now() -> String {
 fn mapping_json(id: &str, m: &Mapping) -> Value {
     let mut v = json!({"UUID": id, "EventSourceArn": m.source, "FunctionArn": arn(&m.function), "BatchSize": m.batch,
            "State": if m.enabled { "Enabled" } else { "Disabled" }, "LastModified": m.modified, "StateTransitionReason": "USER_INITIATED"});
+    v["MaximumBatchingWindowInSeconds"] = m.window.into();
+    if m.report {
+        v["FunctionResponseTypes"] = json!(["ReportBatchItemFailures"]);
+    }
+    if let Some(f) = &m.filter {
+        v["FilterCriteria"] = f.clone();
+    }
     if let Some(s) = &m.start {
         v["StartingPosition"] = s.clone().into();
         v["MaximumRetryAttempts"] = m.retries.into();
         v["BisectBatchOnFunctionError"] = m.bisect.into();
         if let Some(d) = &m.fail_dest {
             v["DestinationConfig"] = json!({"OnFailure": {"Destination": d}});
+        }
+        v["ParallelizationFactor"] = m.par.into();
+        if let Some(t) = m.tumble {
+            v["TumblingWindowInSeconds"] = t.into();
         }
     }
     v
@@ -1192,8 +1208,32 @@ pub async fn api(app: &Arc<App>, op: &str, path: &str, q: &std::collections::Has
                 let id = uuid::Uuid::new_v4().to_string();
                 let bisect = kinesis && j["BisectBatchOnFunctionError"].as_bool().unwrap_or(false);
                 let fail_dest = j["DestinationConfig"]["OnFailure"]["Destination"].as_str().map(String::from);
+                let filter = j["FilterCriteria"].as_object().map(|f| json!({"Filters": f["Filters"]})).filter(|f| f["Filters"].as_array().is_some_and(|a| !a.is_empty()));
+                let window = j["MaximumBatchingWindowInSeconds"].as_u64().unwrap_or(0);
+                if window > 300 {
+                    return Err(bad("MaximumBatchingWindowInSeconds must be between 0 and 300"));
+                }
+                let report = j["FunctionResponseTypes"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some("ReportBatchItemFailures")));
+                if j["FunctionResponseTypes"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() != Some("ReportBatchItemFailures"))) {
+                    return Err(bad("FunctionResponseTypes only supports ReportBatchItemFailures locally"));
+                }
+                let tumble = j["TumblingWindowInSeconds"].as_u64().map(|t| (kinesis && t >= 1).then_some(t)).flatten();
+                if !kinesis && !j["TumblingWindowInSeconds"].is_null() {
+                    return Err(bad("TumblingWindowInSeconds is only supported for Kinesis and DynamoDB Streams locally"));
+                }
+                if j["TumblingWindowInSeconds"].is_number() && j["TumblingWindowInSeconds"].as_u64().unwrap_or(0) < 1 {
+                    return Err(bad("TumblingWindowInSeconds must be at least 1"));
+                }
+                let par = j["ParallelizationFactor"].as_u64().unwrap_or(1);
+                if !kinesis && j["ParallelizationFactor"].as_number().is_some() {
+                    return Err(bad("ParallelizationFactor is only supported for Kinesis and DynamoDB Streams locally"));
+                }
+                if !(1..=10).contains(&par) {
+                    return Err(bad("ParallelizationFactor must be between 1 and 10"));
+                }
                 let m = Mapping { source: src, function: fname, batch: j["BatchSize"].as_u64().unwrap_or(dflt).clamp(1, max), enabled: j["Enabled"].as_bool().unwrap_or(true),
-                                  modified: crate::epoch(), start: start.filter(|_| kinesis), retries, bisect, fail_dest };
+                                  modified: crate::epoch(), start: start.filter(|_| kinesis), retries, bisect, fail_dest,
+                                  filter, window, report, tumble, par };
                 let out = mapping_json(&id, &m);
                 st.maps.insert(id.clone(), m);
                 let app = app.clone();
@@ -1418,31 +1458,96 @@ async fn invoke_async(app: Arc<App>, name: &str, event: Value, icfg: InvokeConfi
 
 // One loop per SQS event source mapping: receive a batch, invoke, delete on success.
 // Failed batches stay in the queue and come back after the visibility timeout (and reach a DLQ via redrive).
+// One loop per SQS mapping. FilterCriteria drops non-matching messages (deleted, as in AWS), the
+// batching window collects up to BatchSize over MaximumBatchingWindowInSeconds, and a
+// ReportBatchItemFailures response re-queues only the reported items.
 async fn poll_sqs(app: Arc<App>, id: String) {
     loop {
-        let Some((queue, func, batch, enabled)) = app.lambda.lock().unwrap().maps.get(&id).map(|m| (m.source.clone(), m.function.clone(), m.batch, m.enabled)) else {
+        let Some((queue, func, batch, enabled, filter, window, report)) = app.lambda.lock().unwrap().maps.get(&id).map(|m| {
+            (m.source.clone(), m.function.clone(), m.batch, m.enabled, m.filter.clone(), m.window, m.report)
+        }) else {
             return; // mapping deleted
         };
         let qname = queue.rsplit(':').next().unwrap_or("").to_string();
-        let msgs = if enabled { app.sqs.lock().unwrap().receive_batch(&qname, batch) } else { vec![] };
+        let mut msgs = if enabled { app.sqs.lock().unwrap().receive_batch(&qname, batch) } else { vec![] };
         if msgs.is_empty() {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
-        let records: Vec<Value> = msgs.iter().map(|m| {
+        // The batching window: keep collecting until BatchSize or the window expires.
+        if window > 0 && msgs.len() < batch as usize {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(window);
+            while msgs.len() < batch as usize {
+                match tokio::time::timeout_at(deadline, async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }).await {
+                    Ok(_) => {
+                        // Keep waiting for the batch to fill: messages may arrive any time inside the window.
+                        let more = app.sqs.lock().unwrap().receive_batch(&qname, (batch as usize - msgs.len()) as u64);
+                        msgs.extend(more);
+                    }
+                    Err(_) => break, // window expired
+                }
+            }
+        }
+        // FilterCriteria: non-matching records never reach the function and are still consumed.
+        let (kept, _dropped): (Vec<Value>, Vec<Value>) = if filter.is_some() {
+            let (k, d): (Vec<Value>, Vec<Value>) = msgs.into_iter().partition(|m| record_matches(filter.as_ref().unwrap(), m));
+            { let mut sqs = app.sqs.lock().unwrap();
+              for m in &d { sqs.delete_receipt(&qname, m["receiptHandle"].as_str().unwrap_or("")); } }
+            (k, d)
+        } else {
+            (msgs, vec![])
+        };
+        if kept.is_empty() {
+            continue;
+        }
+        let records: Vec<Value> = kept.iter().map(|m| {
             let mut r = m.clone();
             r["eventSource"] = "aws:sqs".into();
             r["eventSourceARN"] = queue.clone().into();
             r["awsRegion"] = REGION.as_str().into();
             r
         }).collect();
-        if invoke_logged(&app, &func, json!({ "Records": records }), "sqs").await {
-            let mut sqs = app.sqs.lock().unwrap();
-            for m in &msgs {
-                sqs.delete_receipt(&qname, m["receiptHandle"].as_str().unwrap_or(""));
+        // One invocation; with ReportBatchItemFailures the response names the items to re-queue.
+        let r = invoke(&app, &func, json!({ "Records": records })).await;
+        let ok = matches!(&r, Ok(i) if i.error.is_none());
+        crate::emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": &func, "trigger": "sqs",
+            "status": if ok { 200 } else { 500 }}));
+        let mut failed: Vec<String> = vec![];
+        if ok && report {
+            if let Ok(i) = &r {
+                failed = i.payload["batchItemFailures"].as_array().into_iter().flatten()
+                    .filter_map(|f| f["itemIdentifier"].as_str().map(String::from)).collect();
             }
         }
+        {
+            let mut sqs = app.sqs.lock().unwrap();
+            for m in &kept {
+                let mid = m["messageId"].as_str().unwrap_or("");
+                if !ok || !failed.iter().any(|f| f == mid) {
+                    sqs.delete_receipt(&qname, m["receiptHandle"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        if !ok && window == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await; // failed batch: brief pause before retry
+        }
     }
+}
+
+// FilterCriteria over one raw record (EventBridge pattern syntax; SQS matches the message object,
+// Kinesis the kinesis record object).
+fn record_matches(filter: &Value, record: &Value) -> bool {
+    filter["Filters"].as_array().into_iter().flatten().all(|f| {
+        let p = &f["Pattern"];
+        if p.is_null() {
+            return true; // a filter without a Pattern matches everything
+        }
+        // The wire carries Pattern as a JSON-encoded string; an object (CFN inline) is taken as-is.
+        let parsed = p.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| p.clone());
+        crate::events::matches(&parsed, record)
+    })
 }
 
 // One loop per Kinesis event source mapping: every shard is read in order from its own position. A failed batch is
@@ -1450,31 +1555,81 @@ async fn poll_sqs(app: Arc<App>, id: String) {
 // BisectBatchOnFunctionError splits a failed batch in half and retries each half; a skipped batch's metadata is
 // routed to DestinationConfig.OnFailure. ponytail: no tumbling windows or parallelization factor.
 async fn poll_kinesis(app: Arc<App>, id: String) {
-    let Some((src, start)) = app.lambda.lock().unwrap().maps.get(&id).map(|m| (m.source.clone(), m.start.clone())) else { return };
+    let Some((src, start, tumble)) = app.lambda.lock().unwrap().maps.get(&id).map(|m| (m.source.clone(), m.start.clone(), m.tumble)) else { return };
     let stream = src.rsplit('/').next().unwrap_or("").to_string();
     let mut pos = app.kinesis.lock().unwrap().positions(&stream, start.as_deref() == Some("LATEST"));
     let mut failures = vec![0i64; pos.len()];
+    // Tumbling-window state per shard: (window index, buffered kinesis records, state from the function).
+    let mut win: Vec<(u64, Vec<Value>, Value)> = (0..pos.len()).map(|_| (0, vec![], Value::Null)).collect();
+    let mut last = (String::new(), String::new()); // last known (function, role), for the final flush
     loop {
-        let Some((func, batch, enabled, retries, role, bisect, fail_dest)) = ({
+        let Some((func, batch, enabled, retries, role, bisect, fail_dest, filter, par, report)) = ({
             let l = app.lambda.lock().unwrap();
-            l.maps.get(&id).map(|m| (m.function.clone(), m.batch as usize, m.enabled, m.retries, l.f.get(&m.function).map(|f| f.role.clone()).unwrap_or_default(), m.bisect, m.fail_dest.clone()))
+            l.maps.get(&id).map(|m| (m.function.clone(), m.batch as usize, m.enabled, m.retries,
+                l.f.get(&m.function).map(|f| f.role.clone()).unwrap_or_default(), m.bisect, m.fail_dest.clone(), m.filter.clone(), m.par as usize, m.report))
         }) else {
-            return; // mapping deleted
+            // Mapping deleted: flush any open tumbling window as the final one.
+            if !last.0.is_empty() {
+                flush_windows(&app, &last.0, &last.1, &src, &mut win).await;
+            }
+            return;
         };
+        last = (func.clone(), role.clone());
         let mut busy = false;
         // Follow resharding: newly appended shards start from their beginning (they are empty at creation).
         let cur = app.kinesis.lock().unwrap().shard_count(&stream);
         while pos.len() < cur {
             pos.push(0);
             failures.push(0);
+            win.push((0, vec![], Value::Null));
         }
         for i in 0..pos.len() {
             let recs = if enabled { app.kinesis.lock().unwrap().read(&stream, i, pos[i], batch) } else { vec![] };
             if recs.is_empty() {
                 continue;
             }
+            // FilterCriteria: non-matching records are consumed without invoking.
+            let total = recs.len();
+            let kept: Vec<Value> = recs.into_iter().filter(|r| filter.as_ref().is_none_or(|f| record_matches(f, r))).collect();
+            pos[i] += total - kept.len(); // the filtered-out ones are always consumed
+            if kept.is_empty() {
+                busy = true;
+                continue;
+            }
             busy = true;
-            pos[i] += try_kinesis_batch(&app, &func, i, &src, &role, recs, retries, &mut failures[i], bisect, fail_dest.clone()).await;
+            if tumble.is_some() {
+                // Buffer into per-shard windows; a record whose arrival crosses the boundary closes the
+                // previous window. ponytail: boundaries come from approximateArrivalTimestamp, not a timer.
+                let secs = tumble.unwrap();
+                let boundary = |r: &Value| (r["approximateArrivalTimestamp"].as_f64().unwrap_or(0.0) as u64) / secs;
+                let n = kept.len();
+                for r in kept {
+                    let b = boundary(&r);
+                    if b != win[i].0 && !win[i].1.is_empty() {
+                        run_window(&app, &func, i, &src, &role, &mut win[i], false, retries, &mut failures[i]).await;
+                    }
+                    if win[i].1.is_empty() {
+                        win[i].0 = b;
+                    }
+                    win[i].1.push(r);
+                }
+                pos[i] += n; // buffered into a window, never re-read from the stream
+            } else if par > 1 {
+                // ParallelizationFactor: the batch is split by partition key and the groups run
+                // concurrently; per-key order is preserved. ponytail: groups, not AWS's interleaved batches.
+                let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+                for r in kept.clone() {
+                    groups.entry(r["partitionKey"].as_str().unwrap_or("").to_string()).or_default().push(r);
+                }
+                let mut f = 0i64;
+                let mut advance = 0usize;
+                for (_, g) in groups {
+                    advance += try_kinesis_batch(&app, &func, i, &src, &role, g, retries, &mut f, bisect, fail_dest.clone(), false).await;
+                }
+                pos[i] += advance;
+            } else {
+                pos[i] += try_kinesis_batch(&app, &func, i, &src, &role, kept, retries, &mut failures[i], bisect, fail_dest.clone(), report).await;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await; // give a failed shard a moment before the next pass
         }
         if !busy {
@@ -1485,23 +1640,38 @@ async fn poll_kinesis(app: Arc<App>, id: String) {
 
 // Try one (sub)batch; returns how many leading records are consumed (delivered or skipped). A failed batch is
 // bisected when enabled, so a good half keeps its progress while the bad half retries on its own budget.
-async fn try_kinesis_batch(app: &Arc<App>, func: &str, shard: usize, src: &str, role: &str, recs: Vec<Value>, retries: i64, fail: &mut i64, bisect: bool, dest: Option<String>) -> usize {
+async fn try_kinesis_batch(app: &Arc<App>, func: &str, shard: usize, src: &str, role: &str, recs: Vec<Value>, retries: i64, fail: &mut i64, bisect: bool, dest: Option<String>, report: bool) -> usize {
     let records: Vec<Value> = recs.iter().map(|r| json!({"kinesis": r, "eventSource": "aws:kinesis", "eventVersion": "1.0",
         "eventID": format!("shardId-{shard:012}:{}", r["sequenceNumber"].as_str().unwrap_or("")), "eventName": "aws:kinesis:record",
         "invokeIdentityArn": role, "awsRegion": REGION.as_str(), "eventSourceARN": src})).collect();
-    if invoke_logged(app, func, json!({ "Records": records }), "kinesis").await {
+    // One invoke; with ReportBatchItemFailures the response names the sequence numbers to retry, and
+    // everything before the first failure is discarded (AWS re-sends the rest).
+    let r = invoke(app, func, json!({ "Records": records })).await;
+    let ok = matches!(&r, Ok(i) if i.error.is_none());
+    crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": func, "trigger": "kinesis",
+        "status": if ok { 200 } else { 500 }}));
+    if ok {
         *fail = 0;
+        if report {
+            if let Ok(i) = &r {
+                let bad: Vec<&str> = i.payload["batchItemFailures"].as_array().into_iter().flatten()
+                    .filter_map(|f| f["itemIdentifier"].as_str()).collect();
+                if let Some(first) = bad.first().and_then(|b| recs.iter().position(|x| x["sequenceNumber"].as_str() == Some(b))) {
+                    return first; // records before the first failure are consumed; the rest retry
+                }
+            }
+        }
         return recs.len();
     }
     if bisect && recs.len() > 1 {
         let mid = recs.len() / 2;
         let (a, b) = recs.split_at(mid);
         let (mut fa, mut fb) = (0i64, 0i64);
-        let done = Box::pin(try_kinesis_batch(app, func, shard, src, role, a.to_vec(), retries, &mut fa, bisect, dest.clone())).await;
+        let done = Box::pin(try_kinesis_batch(app, func, shard, src, role, a.to_vec(), retries, &mut fa, bisect, dest.clone(), report)).await;
         if done < a.len() {
             return done; // the first half still blocks the shard; the rest is retried from there
         }
-        return done + Box::pin(try_kinesis_batch(app, func, shard, src, role, b.to_vec(), retries, &mut fb, bisect, dest)).await;
+        return done + Box::pin(try_kinesis_batch(app, func, shard, src, role, b.to_vec(), retries, &mut fb, bisect, dest, report)).await;
     }
     *fail += 1;
     if retries >= 0 && *fail >= retries {
@@ -1519,8 +1689,47 @@ async fn try_kinesis_batch(app: &Arc<App>, func: &str, shard: usize, src: &str, 
         }
         return recs.len(); // give up on this batch
     }
+
     tokio::time::sleep(Duration::from_millis(500)).await;
     0
+}
+
+// Run one tumbling window: invoke with the buffered records and the accumulated state; the function's
+// response becomes the next state. isFinalInvokeForWindow marks the flush on mapping deletion.
+// ponytail: window start/end are derived from the first record's arrival, not the true boundary.
+async fn run_window(app: &Arc<App>, func: &str, shard: usize, src: &str, role: &str, w: &mut (u64, Vec<Value>, Value), final_w: bool, retries: i64, fail: &mut i64) {
+    let records: Vec<Value> = w.1.iter().map(|r| json!({"kinesis": r, "eventSource": "aws:kinesis", "eventVersion": "1.0",
+        "eventID": format!("shardId-{shard:012}:{}", r["sequenceNumber"].as_str().unwrap_or("")), "eventName": "aws:kinesis:record",
+        "invokeIdentityArn": role, "awsRegion": REGION.as_str(), "eventSourceARN": src})).collect();
+    let secs = w.1.first().and_then(|r| r["approximateArrivalTimestamp"].as_f64()).unwrap_or(0.0);
+    let event = json!({"Records": records, "window": {"start": (secs * 1000.0) as u64, "end": ((secs + 1.0) * 1000.0) as u64},
+        "state": w.2.clone(), "shardId": shard, "eventSourceArn": src, "isFinalInvokeForWindow": final_w});
+    if let Ok(inv) = invoke(app, func, event).await {
+        crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": func, "trigger": "kinesis-window",
+            "status": if inv.error.is_none() { 200 } else { 500 }}));
+        if inv.error.is_none() {
+            *fail = 0;
+            w.2 = inv.payload.clone();
+            w.1.clear();
+            return;
+        }
+    }
+    *fail += 1;
+    if retries < 0 || *fail < retries {
+        return; // keep the window for the next pass
+    }
+    *fail = 0;
+    w.1.clear(); // window abandoned like a skipped batch
+}
+
+// Flush every open window as the final one (mapping deletion).
+async fn flush_windows(app: &Arc<App>, func: &str, role: &str, src: &str, win: &mut [(u64, Vec<Value>, Value)]) {
+    let mut f = 0i64;
+    for (i, w) in win.iter_mut().enumerate() {
+        if !w.1.is_empty() {
+            run_window(app, func, i, src, role, w, true, -1, &mut f).await;
+        }
+    }
 }
 
 impl Lambda {
@@ -1613,10 +1822,22 @@ mod tests {
     fn mapping_json_carries_failure_config() {
         let m = Mapping { source: "arn:aws:kinesis:us-east-1:000000000000:stream/s".into(), function: "f".into(), batch: 10,
             enabled: true, modified: 0.0, start: Some("LATEST".into()), retries: 3, bisect: true,
-            fail_dest: Some("arn:aws:sqs:us-east-1:000000000000:bad".into()) };
+            fail_dest: Some("arn:aws:sqs:us-east-1:000000000000:bad".into()), filter: None, window: 0, report: false,
+            tumble: Some(30), par: 2 };
         let v = mapping_json("u", &m);
         assert_eq!(v["BisectBatchOnFunctionError"], true);
         assert_eq!(v["DestinationConfig"]["OnFailure"]["Destination"], "arn:aws:sqs:us-east-1:000000000000:bad");
         assert_eq!(v["MaximumRetryAttempts"], 3);
+        assert_eq!(v["TumblingWindowInSeconds"], 30);
+        assert_eq!(v["ParallelizationFactor"], 2);
+        assert_eq!(v["MaximumBatchingWindowInSeconds"], 0);
+        // FilterCriteria round-trips and ReportBatchItemFailures is listed
+        let m2 = Mapping { filter: Some(json!({"Filters": [{"Pattern": {"data": ["1"]}}]})), report: true, window: 5,
+            source: String::new(), function: String::new(), batch: 1, enabled: true, modified: 0.0, start: None, retries: -1,
+            bisect: false, fail_dest: None, tumble: None, par: 1 };
+        let v2 = mapping_json("u2", &m2);
+        assert_eq!(v2["FilterCriteria"]["Filters"][0]["Pattern"]["data"], json!(["1"]));
+        assert_eq!(v2["FunctionResponseTypes"], json!(["ReportBatchItemFailures"]));
+        assert_eq!(v2["MaximumBatchingWindowInSeconds"], 5);
     }
 }

@@ -4197,6 +4197,202 @@ Resources:
     iam.delete_role(RoleName=f"crexec{run}")
 
 
+
+SRC_SQS_FN = r"""
+import json, os
+def handler(event, ctx):
+    tag = os.environ["TAG"]
+    with open("/tmp/sqsl-" + tag, "a") as f:
+        f.write(json.dumps([r["body"] for r in event["Records"]]) + "\n")
+    bad = [r["messageId"] for r in event["Records"] if r["body"] == "bad"]
+    if bad and not os.path.exists("/tmp/sfail-" + tag):
+        open("/tmp/sfail-" + tag, "w").write("1")
+        return {"batchItemFailures": [{"itemIdentifier": bad[0]}]}
+    return {}
+"""
+
+SRC_KIN_FN = r"""
+import json, os
+def handler(event, ctx):
+    tag = os.environ["TAG"]
+    with open("/tmp/lsrc-" + tag, "a") as f:
+        f.write(json.dumps({"keys": [r["kinesis"]["partitionKey"] for r in event.get("Records", [])],
+                            "n": len(event.get("Records", [])), "window": "window" in event,
+                            "final": event.get("isFinalInvokeForWindow", False),
+                            "state": event.get("state")}) + "\n")
+    if "window" in event:
+        n = (event.get("state") or {}).get("n", 0) + len(event["Records"])
+        return {"n": n}
+    if event.get("Records") and not os.path.exists("/tmp/kfail-" + tag):
+        open("/tmp/kfail-" + tag, "w").write("1")
+        return {"batchItemFailures": [{"itemIdentifier": event["Records"][-1]["kinesis"]["sequenceNumber"]}]}
+    return {}
+"""
+
+
+def test_lambda_source_features():
+    import glob
+    lam, iam, sqs, kin = (boto3.client(n, **kw) for n in ("lambda", "iam", "sqs", "kinesis"))
+    role = iam.create_role(RoleName=f"srcexec{run}", AssumeRolePolicyDocument=json.dumps({"Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    env = {"Variables": {"TAG": run}}
+    sqsf, kinf = f"sqsf{run}", f"kinf{run}"
+    lam.create_function(FunctionName=sqsf, Runtime="python3.12", Handler="index.handler", Role=role,
+                        Code={"ZipFile": zipped({"index.py": SRC_SQS_FN})}, Environment=env)
+    lam.create_function(FunctionName=kinf, Runtime="python3.12", Handler="index.handler", Role=role,
+                        Code={"ZipFile": zipped({"index.py": SRC_KIN_FN})}, Environment=env)
+    for p in glob.glob(f"/tmp/sqsl-{run}") + glob.glob(f"/tmp/lsrc-{run}") + glob.glob(f"/tmp/sfail-{run}") + glob.glob(f"/tmp/kfail-{run}"):
+        os.remove(p)
+    sarn = lam.get_function(FunctionName=sqsf)["Configuration"]["FunctionArn"]
+    karn = lam.get_function(FunctionName=kinf)["Configuration"]["FunctionArn"]
+
+    def lines(path):
+        for _ in range(200):
+            if os.path.exists(path):
+                return [json.loads(x) for x in open(path).read().splitlines() if x]
+            time.sleep(0.1)
+        return []
+
+    # --- SQS: FilterCriteria drops non-matching messages (consumed, never invoked) ---
+    q1 = sqs.create_queue(QueueName=f"srcf{run}", Attributes={"VisibilityTimeout": "1"})["QueueUrl"]
+    f1 = lam.create_event_source_mapping(FunctionName=sqsf, EventSourceArn=f"arn:aws:sqs:us-east-1:000000000000:srcf{run}",
+        BatchSize=10, FunctionResponseTypes=["ReportBatchItemFailures"],
+        FilterCriteria={"Filters": [{"Pattern": json.dumps({"body": ["keep", "bad"]})}]})["UUID"]
+    for b in ("keep", "skip", "bad"):
+        sqs.send_message(QueueUrl=q1, MessageBody=b)
+    got = lines(f"/tmp/sqsl-{run}")
+    assert got and got[0] == ["keep", "bad"], got  # "skip" filtered out, "bad" partial-fails
+    # --- its retry: the "bad" item comes back alone and then succeeds ---
+    for _ in range(200):
+        got = lines(f"/tmp/sqsl-{run}")
+        if len(got) >= 2:
+            break
+        time.sleep(0.1)
+    assert got[1] == ["bad"], got
+    assert int(sqs.get_queue_attributes(QueueUrl=q1, AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]["ApproximateNumberOfMessages"]) == 0
+    lam.delete_event_source_mapping(UUID=f1)
+    lam.delete_function(FunctionName=sqsf)  # keep the log tail small for the next mapping
+
+    # --- SQS: batching window collects into one invoke; ReportBatchItemFailures re-queues one item ---
+    lam.create_function(FunctionName=sqsf, Runtime="python3.12", Handler="index.handler", Role=role,
+                        Code={"ZipFile": zipped({"index.py": SRC_SQS_FN})}, Environment=env)
+    sarn = lam.get_function(FunctionName=sqsf)["Configuration"]["FunctionArn"]
+    os.path.exists(f"/tmp/sqsl-{run}") and os.remove(f"/tmp/sqsl-{run}")
+    q2 = sqs.create_queue(QueueName=f"srcw{run}")["QueueUrl"]
+    f2 = lam.create_event_source_mapping(FunctionName=sqsf, EventSourceArn=f"arn:aws:sqs:us-east-1:000000000000:srcw{run}",
+        BatchSize=10, MaximumBatchingWindowInSeconds=2, FunctionResponseTypes=["ReportBatchItemFailures"])["UUID"]
+    for b in ("a", "b", "c"):
+        sqs.send_message(QueueUrl=q2, MessageBody=b)
+    got = []
+    for _ in range(100):  # the window collects all three into one invoke
+        got = lines(f"/tmp/sqsl-{run}")
+        if got and len(got[0]) == 3:
+            break
+        time.sleep(0.1)
+    assert got and got[0] == ["a", "b", "c"] and len(got) == 1, got  # exactly one invoke with the whole window
+    assert int(sqs.get_queue_attributes(QueueUrl=q2, AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]["ApproximateNumberOfMessages"]) == 0
+    lam.delete_event_source_mapping(UUID=f2)
+
+    # --- Kinesis: tumbling windows accumulate state; deletion flushes the final window ---
+    kin.create_stream(StreamName=f"srct{run}", ShardCount=1)
+    for _ in range(100):
+        try:
+            kin.describe_stream(StreamName=f"srct{run}")
+            break
+        except ClientError:
+            time.sleep(0.1)
+    t1 = lam.create_event_source_mapping(FunctionName=kinf, EventSourceArn=f"arn:aws:kinesis:us-east-1:000000000000:stream/srct{run}",
+        StartingPosition="TRIM_HORIZON", TumblingWindowInSeconds=1)["UUID"]
+    kin.put_record(StreamName=f"srct{run}", Data="w1", PartitionKey="p")
+    kin.put_record(StreamName=f"srct{run}", Data="w2", PartitionKey="p")
+    time.sleep(1.3)  # next record's arrival crosses the window boundary
+    kin.put_record(StreamName=f"srct{run}", Data="w3", PartitionKey="p")
+    kin.put_record(StreamName=f"srct{run}", Data="w4", PartitionKey="p")
+    time.sleep(1.0)  # let the poller consume both before the mapping is deleted
+    win = []
+    for _ in range(200):
+        win = [l for l in lines(f"/tmp/lsrc-{run}") if l["window"]]
+        if win:
+            break
+        time.sleep(0.1)
+    assert len(win) == 1 and win[0]["n"] == 2 and win[0]["final"] is False and win[0]["state"] is None, win
+    lam.delete_event_source_mapping(UUID=t1)
+    for _ in range(200):
+        win = [l for l in lines(f"/tmp/lsrc-{run}") if l["window"]]
+        if len(win) >= 2:
+            break
+        time.sleep(0.1)
+    assert len(win) == 2 and win[1]["n"] == 2 and win[1]["final"] is True and win[1]["state"] == {"n": 2}, win  # state carried over
+
+    # --- Kinesis: ParallelizationFactor groups by partition key, per-key order kept ---
+    kin.create_stream(StreamName=f"srcp{run}", ShardCount=1)
+    for _ in range(100):
+        try:
+            kin.describe_stream(StreamName=f"srcp{run}")
+            break
+        except ClientError:
+            time.sleep(0.1)
+    open(f"/tmp/kfail-{run}", "w").write("1")  # skip the partial-failure branch of the handler
+    p1 = lam.create_event_source_mapping(FunctionName=kinf, EventSourceArn=f"arn:aws:kinesis:us-east-1:000000000000:stream/srcp{run}",
+        StartingPosition="TRIM_HORIZON", ParallelizationFactor=2)["UUID"]
+    seqs = {}
+    for k in ("k1", "k2", "k1", "k2", "k1", "k2"):
+        seqs[k] = kin.put_record(StreamName=f"srcp{run}", Data="d-" + k, PartitionKey=k)["SequenceNumber"]
+    par = []
+    for _ in range(300):
+        par = [l for l in lines(f"/tmp/lsrc-{run}") if not l["window"] and set(l["keys"]) <= {"k1", "k2"}]
+        if sum(l["n"] for l in par) >= 6:
+            break
+        time.sleep(0.1)
+    assert sum(l["n"] for l in par) == 6, par
+    for l in par:
+        assert len(set(l["keys"])) == 1, l  # each invoke got one partition-key group
+    k1_seq = [l["keys"].count("k1") for l in par]
+    assert sum(k1_seq) == 3
+    lam.delete_event_source_mapping(UUID=p1)
+
+    # --- Kinesis: ReportBatchItemFailures retries from the failed record ---
+    kin.create_stream(StreamName=f"srcr{run}", ShardCount=1)
+    for _ in range(100):
+        try:
+            kin.describe_stream(StreamName=f"srcr{run}")
+            break
+        except ClientError:
+            time.sleep(0.1)
+    os.path.exists(f"/tmp/lsrc-{run}") and os.remove(f"/tmp/lsrc-{run}")
+    os.path.exists(f"/tmp/kfail-{run}") and os.remove(f"/tmp/kfail-{run}")
+    r1 = lam.create_event_source_mapping(FunctionName=kinf, EventSourceArn=f"arn:aws:kinesis:us-east-1:000000000000:stream/srcr{run}",
+        StartingPosition="TRIM_HORIZON", FunctionResponseTypes=["ReportBatchItemFailures"])["UUID"]
+    sent = [kin.put_record(StreamName=f"srcr{run}", Data=f"r{i}", PartitionKey="p")["SequenceNumber"] for i in range(3)]
+    retried = []
+    for _ in range(300):
+        retried = [l for l in lines(f"/tmp/lsrc-{run}") if not l["window"]]
+        if len(retried) >= 2:
+            break
+        time.sleep(0.1)
+    assert len(retried) >= 2 and retried[0]["n"] == 3, retried
+    assert retried[1]["n"] == 1, retried  # only the reported record comes back
+    lam.delete_event_source_mapping(UUID=r1)
+
+    # unknown fields are refused, not ignored
+    assert code(lam.create_event_source_mapping, FunctionName=kinf,
+                EventSourceArn="arn:aws:kinesis:us-east-1:000000000000:stream/srcr{run}",
+                StartingPosition="TRIM_HORIZON", ParallelizationFactor=11) == "InvalidParameterValueException"
+    assert code(lam.create_event_source_mapping, FunctionName=kinf,
+                EventSourceArn="arn:aws:sqs:us-east-1:000000000000:srcw{run}",
+                TumblingWindowInSeconds=5) == "InvalidParameterValueException"
+
+    lam.delete_function(FunctionName=sqsf)
+    lam.delete_function(FunctionName=kinf)
+    iam.delete_role(RoleName=f"srcexec{run}")
+    for q in (q1, q2):
+        sqs.delete_queue(QueueUrl=q)
+    for s in ("srct", "srcp", "srcr"):
+        kin.delete_stream(StreamName=f"{s}{run}")
+    for p in glob.glob(f"/tmp/sqsl-{run}") + glob.glob(f"/tmp/lsrc-{run}") + glob.glob(f"/tmp/sfail-{run}") + glob.glob(f"/tmp/kfail-{run}"):
+        os.remove(p)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
