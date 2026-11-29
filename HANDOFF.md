@@ -538,7 +538,7 @@ ssh ubuntu 'bash ~/work/projects/rocalcloud/tools/ubuntu_verify.sh'   # 큰 변�
 - AGENTS.md 1·7·8절과 `town.html` 12절 숫자를 고치고, Playwright 화면 점검을 한다.
 - 남은 날(36~53)의 순서를 다시 본다.
 
-## 36일차 (2026-12-30): Lambda 이벤트 소스 매핑 마무리
+## 36일차 (2026-12-30): Lambda 이벤트 소스 매핑 마무리 — ✅ 완료 (`43cd997`): FilterCriteria(패턴 문자열 파싱·레코드 단위·SQS 삭제)·MaximumBatchingWindowInSeconds·ReportBatchItemFailures(SQS messageId 재큐·Kinesis 첫 실패 seq 이후 재전달)·TumblingWindowInSeconds(arrival 경계·state 누적·삭제 시 final 플러시)·ParallelizationFactor(1~10·키별 그룹 순서 유지), 단위/boto3(60/63)·두 모드 통과·컨테이너 0
 - **`lambda.rs` 856행:** `TumblingWindowInSeconds`(Kinesis·DynamoDB Streams, `state`와 `isFinalInvokeForWindow`)와 `ParallelizationFactor`(1~10, 같은 파티션 키 순서 유지)를 넣는다.
 - **모든 소스 공통:**
   - `FilterCriteria`(EventBridge 패턴 문법 — `events.rs` 매칭 코드를 다시 쓴다)
