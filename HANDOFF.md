@@ -562,7 +562,7 @@ ssh ubuntu 'bash ~/work/projects/rocalcloud/tools/ubuntu_verify.sh'   # 큰 변�
   - 외부 주소는 거부되어야 한다.
   - API destination이 인증 헤더를 달고 호출되어야 한다.
 
-## 38일차 (2027-01-01): Step Functions Express·Activity
+## 38일차 (2027-01-01): Step Functions Express·Activity — ✅ 완료 (`1959c6a`): EXPRESS `StartSyncExecution`(인라인 실행·Create/UpdateStateMachine `.sync`/`.waitForTaskToken`/`:activity:` 거부)·Activity CRUD/`GetActivityTask` 60초 롱폴링(만료 토큰 정리), `start_exec` 리팩토링·`StopExecution` `split_off` 버그 수정, 단위/boto3 테스트(62/65)·우분투 두 모드 통과·컨테이너/스냅샷/프로세스 0개
 - **Express:** `type=EXPRESS` 상태 기계와 `StartSyncExecution`(`sync-states` 경로, 결과를 바로 돌려줌)을 넣는다. Express에서는 `.sync`와 `.waitForTaskToken` 패턴을 거부한다(AWS 동작).
 - **Activity:** `CreateActivity`, `DescribeActivity`, `ListActivities`, `DeleteActivity`, `GetActivityTask`(긴 폴링 최대 60초, 테스트에서는 짧게), Task 상태의 `arn:...:activity:x`. 응답은 14일차 작업 토큰 연산으로 받는다.
 - `sfn.rs` 5행 주석을 고친다.
