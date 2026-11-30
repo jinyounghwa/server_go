@@ -12,7 +12,7 @@ const DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 
 type Q = HashMap<String, String>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Delivery {
     pub protocol: String,
     pub endpoint: String,
@@ -26,6 +26,7 @@ struct Sub {
     protocol: String,
     endpoint: String,
     attrs: BTreeMap<String, String>,
+    token: Option<String>, // http subscriptions: pending until ConfirmSubscription consumes the token
 }
 
 #[derive(Default)]
@@ -141,7 +142,9 @@ impl Sns {
             "GetTopicAttributes" => {
                 let t = topic("TopicArn")?;
                 let mut a = self.topics[&t].clone();
-                a.insert("SubscriptionsConfirmed".into(), self.subs.values().filter(|s| s.topic == t).count().to_string());
+                let (confirmed, pending): (Vec<_>, Vec<_>) = self.subs.values().filter(|s| s.topic == t).partition(|s| s.token.is_none());
+                a.insert("SubscriptionsConfirmed".into(), confirmed.len().to_string());
+                a.insert("SubscriptionsPending".into(), pending.len().to_string());
                 a.insert("SubscriptionsPending".into(), "0".into());
                 a.insert("Owner".into(), ACCOUNT.into());
                 json!({ "Attributes": xml_map(&a) })
@@ -163,12 +166,54 @@ impl Sns {
             "Subscribe" => {
                 let t = topic("TopicArn")?;
                 let (proto, ep) = (p(q, "Protocol")?.to_string(), q.get("Endpoint").cloned().unwrap_or_default());
+                if proto == "https" {
+                    return Err(err("InvalidParameter", "https endpoints are not supported locally (no TLS)"));
+                }
+                if proto == "http" {
+                    // Loopback only (SSRF): same rule as HTTP_PROXY integrations and health checks.
+                    if crate::loopback_url(&ep).is_none() {
+                        return Err(err("InvalidParameter", "Endpoint must be a loopback http URL locally"));
+                    }
+                }
                 if let Some((arn, _)) = self.subs.iter().find(|(_, s)| s.topic == t && s.protocol == proto && s.endpoint == ep) {
                     return Ok((json!({ "SubscriptionArn": arn }), vec![]));
                 }
                 let arn = format!("{t}:{}", uuid::Uuid::new_v4());
-                self.subs.insert(arn.clone(), Sub { topic: t, protocol: proto, endpoint: ep, attrs: entries(q, "Attributes") });
-                json!({ "SubscriptionArn": arn })
+                let mut conf = vec![];
+                let token = if proto == "http" {
+                    // The subscription stays pending: a SubscriptionConfirmation rides to the endpoint,
+                    // ConfirmSubscription (from the SubscribeURL or the Token) activates it.
+                    let tok = uuid::Uuid::new_v4().simple().to_string();
+                    let body = json!({"Type": "SubscriptionConfirmation", "MessageId": uuid::Uuid::new_v4().to_string(),
+                        "Token": tok, "TopicArn": t,
+                        "Message": "You have chosen to subscribe to the topic.\nTo confirm the subscription, visit the SubscribeURL included in this message.",
+                        "SubscribeURL": format!("{}?Action=ConfirmSubscription&Version=2010-03-31&TopicArn={}&Token={}", crate::endpoint(), t, tok),
+                        "Timestamp": chrono::Utc::now().to_rfc3339()});
+                    conf.push(Delivery { protocol: "http".into(), endpoint: ep.clone(), body: body.to_string(),
+                                          attrs: Value::Null, group: None, dedup: None });
+                    Some(tok)
+                } else {
+                    None
+                };
+                self.subs.insert(arn.clone(), Sub { topic: t, protocol: proto, endpoint: ep, attrs: entries(q, "Attributes"), token });
+                if conf.is_empty() {
+                    json!({ "SubscriptionArn": arn })
+                } else {
+                    return Ok((json!({ "SubscriptionArn": arn }), conf));
+                }
+            }
+            "ConfirmSubscription" => {
+                let t = topic("TopicArn")?;
+                let tok = p(q, "Token")?;
+                // The one-time Token is the authentication: the endpoint server followed the SubscribeURL.
+                let out = match self.subs.iter_mut().find(|(_, s)| s.topic == t && s.token.as_deref() == Some(tok)) {
+                    Some((arn, s)) => {
+                        s.token = None;
+                        json!({ "SubscriptionArn": arn })
+                    }
+                    None => return Err(err("InvalidParameter", "Token is invalid or the subscription is already confirmed")),
+                };
+                out
             }
             "Unsubscribe" => {
                 self.subs.remove(p(q, "SubscriptionArn")?);
@@ -186,7 +231,7 @@ impl Sns {
                 for (k, v) in [("SubscriptionArn", a), ("TopicArn", &s.topic), ("Protocol", &s.protocol), ("Endpoint", &s.endpoint), ("Owner", ACCOUNT)] {
                     m.insert(k.into(), v.into());
                 }
-                m.insert("PendingConfirmation".into(), "false".into());
+                m.insert("PendingConfirmation".into(), if s.token.is_some() { "true" } else { "false" }.into());
                 json!({ "Attributes": xml_map(&m) })
             }
             "SetSubscriptionAttributes" => {
@@ -260,7 +305,8 @@ impl Sns {
                     env["MessageAttributes"] = attrs.clone().into();
                 }
                 let deliveries = self.subs.iter()
-                    .filter(|(_, s)| s.topic == t && s.attrs.get("FilterPolicy").is_none_or(|f| filter_ok(f, &attrs)))
+                    .filter(|(_, s)| s.topic == t && s.token.is_none() // pending http subs get nothing
+                        && s.attrs.get("FilterPolicy").is_none_or(|f| filter_ok(f, &attrs)))
                     .map(|(arn, s)| {
                         let raw = s.attrs.get("RawMessageDelivery").is_some_and(|v| v == "true");
                         let mut e = env.clone();
@@ -323,6 +369,7 @@ impl Sns {
     pub fn snap_save(&self) -> Value {
         let subs: Vec<Value> = self.subs.iter().map(|(arn, s)| json!({
             "arn": arn, "topic": s.topic, "protocol": s.protocol, "endpoint": s.endpoint, "attrs": s.attrs,
+            "token": s.token,
         })).collect();
         json!({"topics": self.topics, "subs": subs})
     }
@@ -345,7 +392,7 @@ impl Sns {
             ) else { continue };
             let attrs: BTreeMap<String, String> = s["attrs"].as_object().into_iter().flatten()
                 .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").into())).collect();
-            self.subs.insert(arn.into(), Sub { topic: topic.into(), protocol: protocol.into(), endpoint: endpoint.into(), attrs });
+            self.subs.insert(arn.into(), Sub { topic: topic.into(), protocol: protocol.into(), endpoint: endpoint.into(), attrs, token: s["token"].as_str().map(str::to_string) });
         }
     }
 }
@@ -381,6 +428,51 @@ mod tests {
             let mut m = attrs("n", "5"); m.insert("f".into(), json!({"DataType": "String", "Value": "a.txt"})); m
         }));
         assert!(!filter_ok(&pol(r#"{"n": [1, {"numeric": [">", 100]}]}"#), &attrs("n", "5")), "OR of exact and range");
+    }
+
+    #[test]
+    fn http_subscription_confirmation() {
+        let mut sns = Sns::default();
+        let q = |pairs: &[(&str, &str)]| -> Q { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let t = "arn:aws:sns:us-east-1:000000000000:plain";
+        sns.handle(&q(&[("Action", "CreateTopic"), ("Name", "plain")])).unwrap();
+        // https and non-loopback endpoints are refused (SSRF guard, no TLS)
+        assert!(sns.handle(&q(&[("Action", "Subscribe"), ("TopicArn", t), ("Protocol", "https"), ("Endpoint", "https://127.0.0.1:9/x")])).is_err());
+        assert!(sns.handle(&q(&[("Action", "Subscribe"), ("TopicArn", t), ("Protocol", "http"), ("Endpoint", "http://10.0.0.5:9000/hook")])).is_err());
+        // subscribing returns the SubscriptionConfirmation ride for the endpoint to confirm
+        let (v, conf) = sns.handle(&q(&[("Action", "Subscribe"), ("TopicArn", t), ("Protocol", "http"), ("Endpoint", "http://127.0.0.1:9911/hook")])).unwrap();
+        assert_eq!(conf.len(), 1);
+        assert_eq!(conf[0].protocol, "http");
+        let body: Value = serde_json::from_str(&conf[0].body).unwrap();
+        assert_eq!(body["Type"], "SubscriptionConfirmation");
+        assert!(body["SubscribeURL"].as_str().unwrap().contains("Action=ConfirmSubscription"));
+        let tok = body["Token"].as_str().unwrap().to_string();
+        // pending: Publish delivers nothing to the unconfirmed http subscription
+        let arn = v["SubscriptionArn"].as_str().unwrap().to_string();
+        let (_, ds) = sns.handle(&q(&[("Action", "Publish"), ("TopicArn", t), ("Message", "m1")])).unwrap();
+        assert!(ds.is_empty());
+        // GetSubscriptionAttributes shows PendingConfirmation
+        let (a, _) = sns.handle(&q(&[("Action", "GetSubscriptionAttributes"), ("SubscriptionArn", arn.as_str())])).unwrap();
+        let m = &a["Attributes"]["__entries"];
+        assert_eq!(m["PendingConfirmation"], "true");
+        // the SubscribeURL is a real URL against the local endpoint, GET-friendly
+        let url = body["SubscribeURL"].as_str().unwrap().to_string();
+        assert!(url.starts_with(crate::endpoint().as_str()));
+        let tok2 = url.split("Token=").nth(1).unwrap().to_string();
+        assert_eq!(tok2, tok);
+        // a wrong token is refused; the right one activates the subscription
+        assert!(sns.handle(&q(&[("Action", "ConfirmSubscription"), ("TopicArn", t), ("Token", "bogus")])).is_err());
+        let (c, _) = sns.handle(&q(&[("Action", "ConfirmSubscription"), ("TopicArn", t), ("Token", tok.as_str())])).unwrap();
+        assert_eq!(c["SubscriptionArn"], arn.as_str());
+        // now Publish delivers the notification envelope to the http endpoint
+        let (_, ds) = sns.handle(&q(&[("Action", "Publish"), ("TopicArn", t), ("Message", "hello")])).unwrap();
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].protocol, "http");
+        let n: Value = serde_json::from_str(&ds[0].body).unwrap();
+        assert_eq!(n["Type"], "Notification");
+        assert_eq!(n["Message"], "hello");
+        // confirming twice is an error (the token is one-time)
+        assert!(sns.handle(&q(&[("Action", "ConfirmSubscription"), ("TopicArn", t), ("Token", tok.as_str())])).is_err());
     }
 
     #[test]

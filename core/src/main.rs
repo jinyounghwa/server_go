@@ -59,6 +59,45 @@ pub fn endpoint() -> String {
     format!("http://{}", BIND.replace("0.0.0.0", "127.0.0.1"))
 }
 
+// Parse an http:// URL and accept it only when the host is loopback (SSRF guard, shared by
+// SNS http subscriptions, EventBridge API destinations and API Gateway HTTP_PROXY).
+pub fn loopback_url(uri: &str) -> Option<(String, u16, String)> {
+    let rest = uri.strip_prefix("http://")?;
+    let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let authority = authority.split('?').next().unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => (h.to_string(), p.parse().ok()?),
+        _ => (authority.to_string(), 80),
+    };
+    if host != "localhost" && !host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        return None;
+    }
+    let host = if host == "localhost" { "127.0.0.1".to_string() } else { host };
+    Some((host, port, path))
+}
+
+// Minimal HTTP/1.1 client for loopback targets. POST/PUT/GET with headers, Connection: close,
+// reads the reply to EOF and returns the status. ponytail: no TLS, no chunked decoding, 5s timeout.
+pub async fn http_post(uri: &str, method: &str, hdrs: &[(String, String)], body: &str) -> Result<u16, String> {
+    let (host, port, path) = loopback_url(uri).ok_or_else(|| format!("{uri} is not a loopback http URL"))?;
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    for (k, v) in hdrs {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    let reply = async {
+        let mut s: tokio::net::TcpStream = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e: std::io::Error| e.to_string())?;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        s.write_all(req.as_bytes()).await.map_err(|e: std::io::Error| e.to_string())?;
+        let mut raw: Vec<u8> = Vec::new();
+        s.read_to_end(&mut raw).await.map_err(|e: std::io::Error| e.to_string())?;
+        Ok::<String, String>(String::from_utf8_lossy(&raw).into_owned())
+    };
+    let text: String = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.map_err(|e: tokio::time::error::Elapsed| e.to_string())??;
+    text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| "no status".into())
+}
+
 // ENFORCE_IAM=1 rejects denied requests; otherwise decisions are only reported in events.
 pub(crate) static ENFORCE: LazyLock<bool> = LazyLock::new(|| std::env::var("ENFORCE_IAM").is_ok_and(|v| v == "1"));
 
@@ -311,6 +350,9 @@ fn checks(app: &App, svc: &Svc, body: &[u8]) -> Vec<(String, String)> {
             };
             vec![(format!("{name}:{op}"), res.unwrap_or_else(|| "*".into()))]
         }
+        // SNS ConfirmSubscription arrives unsigned from the endpoint server following the SubscribeURL;
+        // the one-time Token is the authentication (same idea as /_cfn/response).
+        Svc::Sns(q) if q.get("Action").map(String::as_str) == Some("ConfirmSubscription") => vec![],
         Svc::Sns(q) => vec![(format!("sns:{}", q.get("Action").map_or("", String::as_str)),
                              q.get("TopicArn").or(q.get("TargetArn")).cloned().unwrap_or_else(|| "*".into()))],
         Svc::Ddb(op) => {
@@ -417,7 +459,9 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<std:
         Svc::Sqs(op.into())
     } else if let Some((pre, name)) = JSON_TARGETS.iter().find(|(p, _)| target.starts_with(p)) {
         Svc::Json(name, target[pre.len()..].to_string())
-    } else if scope == "iam" || scope == "sts" || (is_form && method == Method::POST) {
+    } else if scope == "iam" || scope == "sts" || (is_form && method == Method::POST)
+        || (method == Method::GET && uri.query().is_some_and(|q| q.contains("Action="))) {
+        // GET with an Action= query is how SNS SubscribeURL confirmations arrive (no body).
         let mut q: HashMap<String, String> = form(uri.query().unwrap_or("")).collect();
         q.extend(form(std::str::from_utf8(&body).unwrap_or("")));
         let version = q.get("Version").cloned().unwrap_or_default();
@@ -498,7 +542,8 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<std:
     let expired = app.iam.lock().unwrap().expired(&akid);
     let sig_err = expired
         .then(|| Some(("ExpiredToken", "The security token included in the request is expired".to_string())))
-        .or_else(|| (*VERIFY && !(service == "cognito-idp" && COGNITO_PUBLIC.contains(&op.as_str())))
+        .or_else(|| (*VERIFY && !(service == "cognito-idp" && COGNITO_PUBLIC.contains(&op.as_str()))
+            && !(service == "sns" && op == "ConfirmSubscription"))
             .then(|| {
                 let iam = app.iam.lock().unwrap();
                 sigv4::verify(&method, &uri, &headers, &body, |k| iam.secret_of(k)).err()
@@ -862,6 +907,9 @@ pub fn send_to_target(app: &Arc<App>, rid: &str, arn: &str, payload: Value, from
     if arn.starts_with("arn:aws:lambda:") {
         let (app, name, from) = (app.clone(), arn.to_string(), from.to_string()); // keeps a :version / :alias qualifier
         tokio::spawn(async move { lambda::invoke_logged(&app, &name, payload, &from).await });
+    } else if arn.contains("api-destination/") {
+        let (app, rid, arn, text) = (app.clone(), rid.to_string(), arn.to_string(), text);
+        tokio::spawn(async move { api_destination_post(&app, &rid, &arn, &text).await });
     } else if arn.starts_with("arn:aws:events:") {
         let bus = arn.rsplit('/').next().unwrap_or("").to_string();
         let entry = json!({"EventBusName": bus, "Source": "lambda", "DetailType": "Function Invocation Result", "Detail": text});
@@ -882,6 +930,29 @@ pub fn send_to_target(app: &Arc<App>, rid: &str, arn: &str, payload: Value, from
         }
     } else {
         deliver(app, rid, &sns::Delivery { protocol: "sqs".into(), endpoint: arn.into(), body: text, attrs: Value::Null, group: None, dedup: None }, from, src);
+    }
+}
+
+// POST an EventBridge target payload to an API destination (loopback only) with the connection's
+// auth header. 2xx is success; the map keeps the status for the retry loop's emit.
+async fn api_destination_post(app: &Arc<App>, rid: &str, arn: &str, text: &str) -> Result<u16, (&'static str, String)> {
+    let name = arn.rsplit('/').next().unwrap_or("");
+    let Some((endpoint, method, auth)) = app.eb.lock().unwrap().api_destination(name) else {
+        return Err(("NO_SUCH_RESOURCE", format!("API destination {arn} does not exist")));
+    };
+    let mut hdrs = vec![("content-type".to_string(), "application/json".to_string())];
+    if let Some((k, v)) = auth {
+        hdrs.push((k, v));
+    }
+    let status = http_post(&endpoint, &method, &hdrs, text)
+        .await
+        .map_err(|e| ("DESTINATION_DELIVERY_FAILED", e))?;
+    emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": "events", "op": "Deliver",
+        "target": arn, "protocol": "http", "status": status}));
+    if (200..300).contains(&status) {
+        Ok(status)
+    } else {
+        Err(("DESTINATION_DELIVERY_FAILED", format!("API destination returned {status}")))
     }
 }
 
@@ -937,6 +1008,10 @@ fn dispatch_eb_target(app: &Arc<App>, rid: &str, target: Value, payload: Value) 
                     }
                     Ok(())
                 }
+            } else if arn.contains("api-destination/") {
+                api_destination_post(&app, &rid, &arn, &text)
+                    .await
+                    .map(|_| ())
             } else {
                 Err(("UNSUPPORTED_TARGET", format!("Unsupported EventBridge target {arn}")))
             };
@@ -985,6 +1060,32 @@ fn start_schedule(app: Arc<App>, bus: String, name: String) {
 // Push a message to its subscriber and report it as its own event.
 fn deliver(app: &Arc<App>, rid: &str, d: &sns::Delivery, from: &str, src: &str) {
     if matches!(d.protocol.as_str(), "sqs" | "lambda") && !service_gate(app, rid, from, &d.endpoint, src) {
+        return;
+    }
+    if d.protocol == "http" {
+        // SNS http delivery: POST the envelope; a non-2xx or a refused connection retries 3 times
+        // at a fixed 200ms interval (ponytail: AWS uses exponential backoff with 12 retries).
+        let (app, rid, d) = (app.clone(), rid.to_string(), d.clone());
+        tokio::spawn(async move {
+            let hdrs = vec![
+                ("content-type".to_string(), "text/plain; charset=UTF-8".to_string()),
+                ("user-agent".to_string(), "Amazon Simple Notification Service Agent".to_string()),
+            ];
+            let mut ok = false;
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                if let Ok(status) = http_post(&d.endpoint, "POST", &hdrs, &d.body).await {
+                    if (200..300).contains(&status) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": "sns", "op": "Deliver",
+                "target": d.endpoint, "protocol": "http", "status": if ok { 200 } else { 502 }}));
+        });
         return;
     }
     let ok = match d.protocol.as_str() {

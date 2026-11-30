@@ -2158,8 +2158,8 @@ def test_eventbridge_dlq_and_archive():
     assert len(replayed) == 1, replayed
     rbody = json.loads(replayed[0]["Body"])
     assert rbody["replay-name"] == f"{p}-rep" and rbody["detail"] == {"ord": 7}, rbody
-    # API Destinations refused (no outbound HTTP)
-    assert code(eb.create_api_destination, Name=f"{p}-api", ConnectionArn="arn:x", InvocationEndpoint="https://example.com", HttpMethod="POST") == "UnsupportedOperationException"
+    # API destinations: non-loopback endpoints are refused (SSRF, no TLS)
+    assert code(eb.create_api_destination, Name=f"{p}-api", ConnectionArn="arn:x", InvocationEndpoint="https://example.com", HttpMethod="POST") == "ValidationException"
 
     eb.delete_archive(ArchiveName=f"{p}-arch")
     eb.remove_targets(Rule=f"{p}-dlq", EventBusName=p, Ids=["missing-fn"]); eb.delete_rule(Name=f"{p}-dlq", EventBusName=p)
@@ -4391,6 +4391,138 @@ def test_lambda_source_features():
         kin.delete_stream(StreamName=f"{s}{run}")
     for p in glob.glob(f"/tmp/sqsl-{run}") + glob.glob(f"/tmp/lsrc-{run}") + glob.glob(f"/tmp/sfail-{run}") + glob.glob(f"/tmp/kfail-{run}"):
         os.remove(p)
+
+
+
+def test_sns_http_and_api_destinations():
+    import threading, http.server, urllib.request
+    from urllib.parse import urlparse
+    port = 19170 + (int(run, 36) % 500)
+    received = []  # (method, path, {lower: value}, body)
+    fails = {}  # path -> failures left before we answer 200
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def _do(self):
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(n).decode() if n else ""
+            received.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+            if self.path in fails and fails[self.path] > 0:
+                fails[self.path] -= 1
+                self.send_response(500)
+            else:
+                self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        do_POST = _do
+        do_GET = _do
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def wait_for(pred, tries=200):
+        for _ in range(tries):
+            got = [r for r in received if pred(r)]
+            if got:
+                return got
+            time.sleep(0.1)
+        return []
+
+    sns, eb = boto3.client("sns", **kw), boto3.client("events", **kw)
+    topic = sns.create_topic(Name=f"httpt{run}")["TopicArn"]
+
+    # non-loopback and https endpoints are refused
+    assert code(sns.subscribe, TopicArn=topic, Protocol="http", Endpoint="http://10.0.0.5:9000/hook") == "InvalidParameter"
+    assert code(sns.subscribe, TopicArn=topic, Protocol="https", Endpoint="https://127.0.0.1:9/hook") == "InvalidParameter"
+
+    # subscribe: the endpoint gets a SubscriptionConfirmation and follows the SubscribeURL
+    sub = sns.subscribe(TopicArn=topic, Protocol="http", Endpoint=f"http://127.0.0.1:{port}/hook")["SubscriptionArn"]
+    conf = wait_for(lambda r: r[1].startswith("/hook"))
+    assert conf and conf[0][0] == "POST", conf
+    body = json.loads(conf[0][3])
+    assert body["Type"] == "SubscriptionConfirmation" and body["TopicArn"] == topic, body
+    url = body["SubscribeURL"]
+    assert url.startswith("http://127.0.0.1:") and "Token=" in url, url
+    r = urllib.request.urlopen(url, timeout=5)
+    xml = r.read().decode()
+    assert "SubscriptionArn" in xml and sub in xml, xml  # the GET confirmed the subscription
+
+    # pending subscription: no delivery before ConfirmSubscription
+    sub2 = sns.subscribe(TopicArn=topic, Protocol="http", Endpoint=f"http://127.0.0.1:{port}/hook2")["SubscriptionArn"]
+    sns.publish(TopicArn=topic, Message="hello")
+    notes = wait_for(lambda r: r[1] == "/hook" and "Notification" in r[3])
+    assert notes and notes[0][0] == "POST", notes
+    n = json.loads(notes[0][3])
+    assert n["Type"] == "Notification" and n["Message"] == "hello" and n["TopicArn"] == topic, n
+    assert not [r for r in received if r[1] == "/hook2" and "Notification" in r[3]], "pending subscription must not receive notifications"
+    attrs = sns.get_subscription_attributes(SubscriptionArn=sub2)["Attributes"]
+    assert attrs["PendingConfirmation"] == "true"
+    attrs = sns.get_subscription_attributes(SubscriptionArn=sub)["Attributes"]
+    assert attrs["PendingConfirmation"] == "false"
+
+    # a failing endpoint retries: first POST 500, then 200 (fixed 3-retry policy)
+    sns.subscribe(TopicArn=topic, Protocol="http", Endpoint=f"http://127.0.0.1:{port}/retry{run}")
+    conf2 = wait_for(lambda r: r[1] == f"/retry{run}")
+    body2 = json.loads(conf2[0][3])
+    sns.confirm_subscription(TopicArn=topic, Token=body2["Token"])
+    fails[f"/retry{run}"] = 1  # the notification POST fails once, the retry succeeds
+    sns.publish(TopicArn=topic, Message="again")
+    retr = wait_for(lambda r: r[1] == f"/retry{run}" and r[0] == "POST" and "again" in r[3])
+    for _ in range(100):  # exactly one failed POST plus one successful retry, no more
+        posts = [r for r in received if r[1] == f"/retry{run}" and r[0] == "POST" and "again" in r[3]]
+        if len(posts) >= 2:
+            break
+        time.sleep(0.1)
+    time.sleep(0.8)
+    posts = [r for r in received if r[1] == f"/retry{run}" and r[0] == "POST" and "again" in r[3]]
+    assert len(posts) == 2, posts  # 500 then 200: the retry policy kicked in exactly once
+
+    # --- EventBridge API destinations with connection auth headers ---
+    c1 = eb.create_connection(Name=f"keyc{run}", AuthorizationType="API_KEY",
+                              AuthParameters={"ApiKeyAuthParameters": {"ApiKeyName": "x-api-key", "ApiKeyValue": "sekret-1"}})["ConnectionArn"]
+    c2 = eb.create_connection(Name=f"basic{run}", AuthorizationType="BASIC",
+                              AuthParameters={"BasicAuthParameters": {"Username": "u1", "Password": "p1"}})["ConnectionArn"]
+    d1 = eb.create_api_destination(Name=f"dest{run}", ConnectionArn=c1,
+                                   InvocationEndpoint=f"http://127.0.0.1:{port}/dest1", HttpMethod="POST")["ApiDestinationArn"]
+    d2 = eb.create_api_destination(Name=f"dest2{run}", ConnectionArn=c2,
+                                   InvocationEndpoint=f"http://127.0.0.1:{port}/dest2", HttpMethod="POST")["ApiDestinationArn"]
+    # external endpoints and unknown connections are refused; OAUTH has no local flow
+    assert code(eb.create_api_destination, Name="bad", ConnectionArn=c1, HttpMethod="POST",
+                InvocationEndpoint="http://example.com/x") == "ValidationException"
+    assert code(eb.create_api_destination, Name="bad", ConnectionArn=c1, HttpMethod="POST",
+                InvocationEndpoint="https://127.0.0.1:9/x") == "ValidationException"
+    assert code(eb.create_api_destination, Name="bad", ConnectionArn="arn:aws:events:us-east-1:000000000000:connection/nope", HttpMethod="POST",
+                InvocationEndpoint=f"http://127.0.0.1:{port}/x") == "ValidationException"
+    assert code(eb.create_connection, Name="bad", AuthorizationType="OAUTH_CLIENT_CREDENTIALS", AuthParameters={}) == "ValidationException"
+    # a rule target with an unknown api destination is refused
+    eb.put_rule(Name=f"r{run}", EventPattern=json.dumps({"source": ["shtest"]}))
+    assert code(eb.put_targets, Rule=f"r{run}",
+                Targets=[{"Id": "t", "Arn": "arn:aws:events:us-east-1:000000000000:api-destination/missing"}]) == "ValidationException"
+    eb.put_targets(Rule=f"r{run}", Targets=[{"Id": "t1", "Arn": d1}, {"Id": "t2", "Arn": d2}])
+    eb.put_events(Entries=[{"Source": "shtest", "DetailType": "Ping", "Detail": json.dumps({"n": 7})}])
+    got1 = wait_for(lambda r: r[1] == "/dest1")
+    assert got1 and got1[0][2]["x-api-key"] == "sekret-1", got1
+    assert json.loads(got1[0][3])["detail"]["n"] == 7, got1[0][3]
+    got2 = wait_for(lambda r: r[1] == "/dest2")
+    assert got2 and got2[0][2]["authorization"] == "Basic " + __import__("base64").b64encode(b"u1:p1").decode(), got2
+    # Describe/List round-trips and deletes
+    dd = eb.describe_api_destination(Name=f"dest{run}")
+    assert dd["ApiDestinationState"] == "ACTIVE" and dd["ConnectionArn"] == c1
+    assert len(eb.list_connections()["Connections"]) >= 2
+    assert len(eb.list_api_destinations()["ApiDestinations"]) >= 2
+    eb.delete_connection(Name=f"keyc{run}")
+    eb.delete_connection(Name=f"basic{run}")
+    eb.delete_api_destination(Name=f"dest{run}")
+    eb.delete_api_destination(Name=f"dest2{run}")
+    assert code(eb.describe_api_destination, Name=f"dest{run}") == "ResourceNotFoundException"
+
+    for s in (sub, sub2):
+        sns.unsubscribe(SubscriptionArn=s)
+    sns.delete_topic(TopicArn=topic)
+    eb.remove_targets(Rule=f"r{run}", Ids=["t1", "t2"])
+    eb.delete_rule(Name=f"r{run}")
+    srv.shutdown()
 
 
 if __name__ == "__main__":

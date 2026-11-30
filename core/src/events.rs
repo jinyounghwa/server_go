@@ -1,8 +1,9 @@
 // EventBridge (JSON 1.1): buses, rules with event patterns or rate()/cron() schedules (UTC), targets with Input,
 // InputPath, InputTransformer, RetryPolicy and DeadLetterConfig (SQS), plus Archives and Replays.
-// ponytail: cron L/W/# are rejected; API destinations are refused (no outbound HTTP).
+// ponytail: cron L/W/# are rejected. API destinations call loopback http endpoints only (SSRF guard, no TLS).
 use crate::{epoch, err, need, ApiErr, ACCOUNT, REGION};
 use serde_json::{json, Value};
+use base64::Engine;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,8 +45,17 @@ pub struct Events {
     rules: BTreeMap<(String, String), Rule>,
     archives: BTreeMap<String, Archive>,
     replays: BTreeMap<String, Replay>,
+    connections: BTreeMap<String, Value>, // name -> {AuthorizationType, header}
+    api_destinations: BTreeMap<String, Value>, // name -> {endpoint, method, connection}
     generation: u64,
     sent: u64,
+}
+
+fn connection_arn(name: &str) -> String {
+    format!("arn:aws:events:{}:{ACCOUNT}:connection/{name}", *REGION)
+}
+fn api_dest_arn(name: &str) -> String {
+    format!("arn:aws:events:{}:{ACCOUNT}:api-destination/{name}", *REGION)
 }
 
 fn archive_arn(name: &str) -> String {
@@ -286,6 +296,16 @@ impl Events {
         if bus == "default" || self.buses.contains(bus) { Ok(()) } else { Err(err("ResourceNotFoundException", format!("Event bus {bus} does not exist."))) }
     }
 
+    // Resolve an api destination to (endpoint, method, auth header) for main.rs delivery.
+    pub fn api_destination(&self, name: &str) -> Option<(String, String, Option<(String, String)>)> {
+        let d = self.api_destinations.get(name)?;
+        let conn = d["Connection"].as_str()?.rsplit('/').next()?.to_string();
+        let header = self.connections.get(&conn).and_then(|c| c["header"].as_array().and_then(|a| {
+            Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))
+        }));
+        Some((d["InvocationEndpoint"].as_str()?.to_string(), d["HttpMethod"].as_str()?.to_string(), header))
+    }
+
     // Whether a bus ARN's name is a real bus here (used by Lambda destination validation).
     pub fn bus_exists(&self, bus: &str) -> bool {
         self.bus_ok(bus).is_ok()
@@ -385,6 +405,16 @@ impl Events {
             "PutTargets" => {
                 let n = need(r, "Rule")?;
                 let rule = self.rules.get_mut(&(bus, n.into())).ok_or_else(|| not_found(n))?;
+                // API destination targets must exist at save time (like S3 notification targets).
+                for t in r["Targets"].as_array().into_iter().flatten() {
+                    let a = t["Arn"].as_str().unwrap_or("");
+                    if a.contains("api-destination/") {
+                        let name = a.rsplit('/').next().unwrap_or("");
+                        if !self.api_destinations.contains_key(name) {
+                            return Err(err("ValidationException", format!("API destination {name} does not exist")));
+                        }
+                    }
+                }
                 for t in r["Targets"].as_array().into_iter().flatten() {
                     let it = &t["InputTransformer"];
                     if !it.is_null() && (it["InputTemplate"].as_str().is_none()
@@ -569,8 +599,96 @@ impl Events {
                     .collect();
                 json!({"Replays": list})
             }
-            "CreateApiDestination" | "CreateConnection" => {
-                return Err(err("UnsupportedOperationException", format!("{op} is not supported locally (outbound HTTP is disabled)")));
+            "CreateConnection" => {
+                let name = need(r, "Name")?;
+                if self.connections.contains_key(name) {
+                    return Err(err("ResourceAlreadyExistsException", "A connection with the same name already exists"));
+                }
+                let ty = need(r, "AuthorizationType")?;
+                // The header the destination will carry. Secrets are kept in state (local emulator) but
+                // redacted from Describe/List. ponytail: OAUTH_CLIENT_CREDENTIALS needs a token flow over TLS.
+                let header = match ty {
+                    "API_KEY" => {
+                        let a = r["AuthParameters"]["ApiKeyAuthParameters"].as_object().ok_or_else(|| err("ValidationException", "AuthParameters.ApiKeyAuthParameters is required for API_KEY connections"))?;
+                        let (k, v) = (a.get("ApiKeyName").and_then(Value::as_str).ok_or_else(|| err("ValidationException", "ApiKeyName is required"))?,
+                            a.get("ApiKeyValue").and_then(Value::as_str).unwrap_or(""));
+                        (k.to_string(), v.to_string())
+                    }
+                    "BASIC" => {
+                        let a = r["AuthParameters"]["BasicAuthParameters"].as_object().ok_or_else(|| err("ValidationException", "AuthParameters.BasicAuthParameters is required for BASIC connections"))?;
+                        let (u, pw) = (a.get("Username").and_then(Value::as_str).unwrap_or(""), a.get("Password").and_then(Value::as_str).unwrap_or(""));
+                        ("authorization".to_string(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{pw}"))))
+                    }
+                    _ => return Err(err("ValidationException", "AuthorizationType must be API_KEY, BASIC or OAUTH_CLIENT_CREDENTIALS (only API_KEY and BASIC work locally)")),
+                };
+                let mut c = json!({"Name": name, "AuthorizationType": ty, "header": [header.0, header.1],
+                    "Description": r["Description"].as_str().unwrap_or("")});
+                c["_arn"] = connection_arn(name).into();
+                self.connections.insert(name.into(), c.clone());
+                json!({"ConnectionArn": connection_arn(name), "ConnectionState": "AUTHENTICATED"})
+            }
+            "DescribeConnection" => {
+                let name = need(r, "Name")?;
+                let c = self.connections.get(name).ok_or_else(|| err("ResourceNotFoundException", "Connection does not exist"))?;
+                json!({"ConnectionArn": connection_arn(name), "Name": name, "ConnectionState": "AUTHENTICATED",
+                    "AuthorizationType": c["AuthorizationType"], "Description": c["Description"], "SecretArn": ""})
+            }
+            "ListConnections" => {
+                let pre = r["NamePrefix"].as_str().unwrap_or("");
+                let list: Vec<Value> = self.connections.values().filter(|c| c["Name"].as_str().is_some_and(|n| n.starts_with(pre)))
+                    .map(|c| json!({"ConnectionArn": c["_arn"], "Name": c["Name"], "ConnectionState": "AUTHENTICATED", "AuthorizationType": c["AuthorizationType"]})).collect();
+                json!({"Connections": list})
+            }
+            "DeleteConnection" => {
+                if self.connections.remove(need(r, "Name")?).is_none() {
+                    return Err(err("ResourceNotFoundException", "Connection does not exist"));
+                }
+                json!({})
+            }
+            "CreateApiDestination" => {
+                let name = need(r, "Name")?;
+                if self.api_destinations.contains_key(name) {
+                    return Err(err("ResourceAlreadyExistsException", "An API destination with the same name already exists"));
+                }
+                let endpoint = need(r, "InvocationEndpoint")?;
+                // Loopback http only (SSRF): same rule as SNS http subscriptions and HTTP_PROXY.
+                if crate::loopback_url(endpoint).is_none() {
+                    return Err(err("ValidationException", "InvocationEndpoint must be a loopback http URL locally (https is not supported)"));
+                }
+                let conn = need(r, "ConnectionArn")?;
+                let cname = conn.rsplit('/').next().unwrap_or("");
+                if !self.connections.contains_key(cname) {
+                    return Err(err("ValidationException", format!("Connection {conn} does not exist")));
+                }
+                let method = r["HttpMethod"].as_str().unwrap_or("POST").to_string();
+                if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "PATCH") {
+                    return Err(err("ValidationException", "HttpMethod must be GET, POST, PUT, DELETE, HEAD or PATCH"));
+                }
+                let mut d = json!({"Name": name, "InvocationEndpoint": endpoint, "HttpMethod": method,
+                    "Connection": conn, "Description": r["Description"].as_str().unwrap_or("")});
+                d["_arn"] = api_dest_arn(name).into();
+                self.api_destinations.insert(name.into(), d.clone());
+                json!({"ApiDestinationArn": api_dest_arn(name), "ApiDestinationState": "ACTIVE"})
+            }
+            "DescribeApiDestination" => {
+                let name = need(r, "Name")?;
+                let d = self.api_destinations.get(name).ok_or_else(|| err("ResourceNotFoundException", "API destination does not exist"))?;
+                json!({"ApiDestinationArn": d["_arn"], "Name": name, "ApiDestinationState": "ACTIVE",
+                    "InvocationEndpoint": d["InvocationEndpoint"], "HttpMethod": d["HttpMethod"], "ConnectionArn": d["Connection"],
+                    "InvocationRateLimitPerSecond": 10, "Description": d["Description"]})
+            }
+            "ListApiDestinations" => {
+                let pre = r["NamePrefix"].as_str().unwrap_or("");
+                let list: Vec<Value> = self.api_destinations.values().filter(|d| d["Name"].as_str().is_some_and(|n| n.starts_with(pre)))
+                    .map(|d| json!({"ApiDestinationArn": d["_arn"], "Name": d["Name"], "ApiDestinationState": "ACTIVE",
+                                    "InvocationEndpoint": d["InvocationEndpoint"], "HttpMethod": d["HttpMethod"], "ConnectionArn": d["Connection"]})).collect();
+                json!({"ApiDestinations": list})
+            }
+            "DeleteApiDestination" => {
+                if self.api_destinations.remove(need(r, "Name")?).is_none() {
+                    return Err(err("ResourceNotFoundException", "API destination does not exist"));
+                }
+                json!({})
             }
             _ => return Err(err("UnknownOperationException", format!("{op} is not supported yet"))),
         };
@@ -583,13 +701,31 @@ impl Events {
             "retention_days": a.retention_days, "desc": a.desc, "created": a.created,
             "events": a.events.iter().map(|(t, e)| json!([t, e])).collect::<Vec<_>>(),
         })).collect();
-        json!({"buses": self.buses, "archives": archives})
+        let connections: Vec<Value> = self.connections.values().map(|c| c.clone()).collect();
+        let dests: Vec<Value> = self.api_destinations.values().map(|d| d.clone()).collect();
+        json!({"buses": self.buses, "archives": archives, "connections": connections, "api_destinations": dests})
     }
 
     pub fn snap_load(&mut self, v: &Value) {
         self.buses.clear();
         self.archives.clear();
         self.replays.clear();
+        self.connections.clear();
+        self.api_destinations.clear();
+        for c in v["connections"].as_array().into_iter().flatten() {
+            if let Some(n) = c["Name"].as_str() {
+                let mut c = c.clone();
+                c["_arn"] = connection_arn(n).into();
+                self.connections.insert(n.into(), c);
+            }
+        }
+        for d in v["api_destinations"].as_array().into_iter().flatten() {
+            if let Some(n) = d["Name"].as_str() {
+                let mut d = d.clone();
+                d["_arn"] = api_dest_arn(n).into();
+                self.api_destinations.insert(n.into(), d);
+            }
+        }
         for b in v["buses"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             self.buses.insert(b.into());
         }
@@ -610,7 +746,7 @@ impl Events {
     }
 
     pub fn admin(&self) -> Value {
-        self.rules
+        let mut out: Vec<Value> = self.rules
             .iter()
             .map(|((b, n), r)| {
                 let rows: Vec<Value> = r.targets.iter().map(|t| json!([t["Id"], t["Arn"], t["Input"].as_str().or(t["InputPath"].as_str()).or(t["InputTransformer"]["InputTemplate"].as_str()).unwrap_or("이벤트 전체")])).collect();
@@ -618,7 +754,17 @@ impl Events {
                 json!({"name": if b == "default" { n.clone() } else { format!("{b}/{n}") }, "count": rows.len(),
                        "sub": format!("{} · {when}", if r.enabled { "켜짐" } else { "꺼짐" }), "cols": ["대상 ID", "ARN", "입력"], "rows": rows})
             })
-            .collect()
+            .collect();
+        if !self.connections.is_empty() {
+            out.push(json!({"name": "connections", "count": self.connections.len(), "sub": "인증 헤더 포함 안 함",
+                "cols": ["이름", "인증 유형"], "rows": self.connections.values().map(|c| json!([c["Name"], c["AuthorizationType"]])).collect::<Vec<_>>()}));
+        }
+        if !self.api_destinations.is_empty() {
+            out.push(json!({"name": "api-destinations", "count": self.api_destinations.len(), "sub": "루프백만",
+                "cols": ["이름", "엔드포인트", "메서드"], "rows": self.api_destinations.values()
+                    .map(|d| json!([d["Name"], d["InvocationEndpoint"], d["HttpMethod"]])).collect::<Vec<_>>()}));
+        }
+        out.into()
     }
 }
 
