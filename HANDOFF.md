@@ -550,7 +550,7 @@ ssh ubuntu 'bash ~/work/projects/rocalcloud/tools/ubuntu_verify.sh'   # 큰 변�
   - 부분 실패 응답이면 실패한 항목만 다시 와야 한다.
   - 텀블링 윈도의 state가 누적되어야 한다.
 
-## 37일차 (2026-12-31): SNS http(s) 구독·EventBridge API destinations (루프백만)
+## 37일차 (2026-12-31): SNS http(s) 구독·EventBridge API destinations (루프백만) — ✅ 완료 (`3fd4c35`): 루프백 http 구독(SubscriptionConfirmation·ConfirmSubscription 무서명 GET·토큰 1회용)·3회 고정 재시도 배달·Connection(API_KEY/BASIC)·ApiDestination(인증 헤더 POST·PutTargets 검증), 단위/boto3(61/64)·두 모드 통과
 - **`sns.rs` 4행·`main.rs` 928행:** `http`·`https` 프로토콜 구독을 넣는다.
   - **엔드포인트는 루프백만 허용한다**(SSRF 방지, 8일차 HTTP_PROXY와 같은 검사 함수를 쓴다). https는 TLS 크레이트가 없으니 거부한다.
   - `SubscriptionConfirmation` 메시지(SubscribeURL·Token)를 보내고, `ConfirmSubscription` 전에는 배달하지 않는다.
