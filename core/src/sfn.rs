@@ -3,7 +3,9 @@
 // A failing branch or item stops the rest. JSONPath supports $.a.b[0], [*], [-1], ['key'], and $$ context paths;
 // filter expressions ?(...) are rejected. Task states honour TimeoutSeconds (default 60s) and heartbeats,
 // and .waitForTaskToken integrations pause until SendTaskSuccess/Failure (see Sfn.waiting). ponytail: no JSONata, no
-// Express sync starts, waiting task tokens are memory-only and lost on restart.
+// GetActivityTask workers resolve activity tasks. EXPRESS machines run StartSyncExecution inline; .sync and
+// .waitForTaskToken are refused in EXPRESS definitions (AWS behaviour). ponytail: no JSONata, waiting task tokens
+// (including queued activity tasks) are memory-only and lost on restart.
 use crate::{b64, epoch, err, need, unb64, ApiErr, App, ACCOUNT, REGION};
 use md5::Md5;
 use rand::Rng;
@@ -39,6 +41,48 @@ pub struct Sfn {
     waiting: BTreeMap<String, Wait>,
     // Tokens already resolved/timed out, so late SendTask* gets TaskTimedOut. Capped at 4096.
     done: BTreeSet<String>,
+    // Activities and their queued tasks (token, input) waiting for a GetActivityTask worker.
+    // ponytail: the queue rides the same memory-only waiting map, so a restart drops it.
+    activities: BTreeMap<String, Activity>,
+}
+
+struct Activity {
+    name: String,
+    created: f64,
+    desc: String,
+    queue: Vec<(String, Value)>,
+}
+
+fn activity_arn(n: &str) -> String {
+    format!("arn:aws:states:{}:{ACCOUNT}:activity:{n}", *REGION)
+}
+
+// EXPRESS machines may not use .sync or .waitForTaskToken integrations (AWS behaviour). The check walks
+// every Resource field, including nested Parallel/Map states.
+fn express_forbidden(def: &str) -> Option<String> {
+    fn walk(v: &Value, out: &mut Option<String>) {
+        if let Some(o) = v.as_object() {
+            for (k, x) in o {
+                if k == "Resource" {
+                    if let Some(r) = x.as_str() {
+                        // .sync and .waitForTaskToken need callback tokens; activities park a worker —
+                        // both would block an Express sync request (AWS rejects them too).
+                        if r.ends_with(".sync") || r.ends_with(".waitForTaskToken") || r.contains(":activity:") {
+                            *out = Some(r.to_string());
+                        }
+                    }
+                }
+                walk(x, out);
+            }
+        } else if let Some(a) = v.as_array() {
+            for x in a {
+                walk(x, out);
+            }
+        }
+    }
+    let mut out = None;
+    walk(&serde_json::from_str::<Value>(def).unwrap_or_default(), &mut out);
+    out
 }
 
 enum TaskOutcome {
@@ -655,7 +699,15 @@ fn run_states<'a>(app: &'a Arc<App>, exec: &'a str, def: &'a Value, input: Value
                         Some(pp) => template(pp, &eff2, &sctx2)?,
                         None => eff2,
                     };
-                    if wtt.is_some() {
+                    if resource.starts_with("arn:aws:states:") && resource.contains(":activity:") {
+                        // Activity task: the input is queued for a GetActivityTask worker; the same token
+                        // mechanism as .waitForTaskToken resolves it via SendTaskSuccess/Failure.
+                        let tok = uuid::Uuid::new_v4().simple().to_string();
+                        if !app.sfn.lock().unwrap().enqueue_activity(resource, &tok, p) {
+                            return Err(fail("States.Runtime", format!("Activity {resource} does not exist")));
+                        }
+                        wait_task(app, exec, &cur, &tok, st).await
+                    } else if wtt.is_some() {
                         let _sent = task(app, resource, p).await?;
                         wait_task(app, exec, &cur, &token, st).await
                     } else {
@@ -807,6 +859,35 @@ impl Sfn {
         v
     }
 
+    // Queue a task for a GetActivityTask worker; false when the activity does not exist.
+    pub fn enqueue_activity(&mut self, arn: &str, token: &str, input: Value) -> bool {
+        match self.activities.get_mut(arn) {
+            Some(a) => {
+                a.queue.push((token.into(), input));
+                true
+            }
+            None => false,
+        }
+    }
+
+    // StartSyncExecution response: the final execution state inline (main.rs awaited run() first).
+    pub fn sync_result(&self, arn: &str) -> Value {
+        match self.execs.get(arn) {
+            Some(x) => {
+                let mut v = json!({"executionArn": arn, "stateMachineArn": x.machine, "name": x.name, "status": x.status,
+                                   "startDate": x.start, "stopDate": x.stop.unwrap_or(x.start)});
+                if let Some(o) = &x.output {
+                    v["output"] = o.to_string().into();
+                }
+                if let Some((e, c)) = &x.error {
+                    (v["error"], v["cause"]) = (e.clone().into(), c.clone().into());
+                }
+                v
+            }
+            None => json!({"executionArn": arn, "status": "FAILED", "error": "States.Runtime", "cause": "execution vanished"}),
+        }
+    }
+
     // Returns the response and, for StartExecution, the execution to run.
     pub fn handle(&mut self, op: &str, r: &Value) -> Result<(Value, Option<String>), ApiErr> {
         let v = match op {
@@ -817,13 +898,19 @@ impl Sfn {
                 if parsed["StartAt"].as_str().is_none_or(|s| parsed["States"].get(s).is_none()) {
                     return Err(err("InvalidDefinition", "Invalid State Machine Definition: StartAt must name a state in States"));
                 }
+                let ty = r["type"].as_str().unwrap_or("STANDARD");
+                if ty == "EXPRESS" {
+                    if let Some(res) = express_forbidden(def) {
+                        return Err(err("InvalidDefinition", format!("Express state machines cannot use .sync, .waitForTaskToken or activity integrations: {res}")));
+                    }
+                }
                 let arn = machine_arn(n);
                 if self.machines.get(&arn).is_some_and(|m| m.def != def) {
                     return Err(err("StateMachineAlreadyExists", format!("State Machine Already Exists: '{arn}'")));
                 }
                 let created = epoch();
                 self.machines.entry(arn.clone()).or_insert(Machine { name: n.into(), def: def.into(), role: r["roleArn"].as_str().unwrap_or("").into(),
-                    ty: r["type"].as_str().unwrap_or("STANDARD").into(), created });
+                    ty: ty.into(), created });
                 json!({"stateMachineArn": arn, "creationDate": self.machines[&arn].created})
             }
             "DescribeStateMachine" => {
@@ -838,6 +925,11 @@ impl Sfn {
                 let m = self.machines.get_mut(a).ok_or_else(|| not_found("StateMachine", a))?;
                 if let Some(d) = r["definition"].as_str() {
                     serde_json::from_str::<Value>(d).map_err(|e| err("InvalidDefinition", e.to_string()))?;
+                    if m.ty == "EXPRESS" {
+                        if let Some(bad) = express_forbidden(d) {
+                            return Err(err("InvalidDefinition", format!("EXPRESS state machines do not support {bad}")));
+                        }
+                    }
                     m.def = d.into();
                 }
                 if let Some(role) = r["roleArn"].as_str() {
@@ -849,21 +941,45 @@ impl Sfn {
                 self.machines.remove(need(r, "stateMachineArn")?);
                 json!({})
             }
-            "StartExecution" => {
-                let a = need(r, "stateMachineArn")?;
-                let m = self.machines.get(a).ok_or_else(|| not_found("StateMachine", a))?;
-                let name = r["name"].as_str().map_or_else(|| uuid::Uuid::new_v4().to_string(), String::from);
-                let arn = format!("arn:aws:states:{}:{ACCOUNT}:execution:{}:{name}", *REGION, m.name);
-                if self.execs.contains_key(&arn) {
-                    return Err(err("ExecutionAlreadyExists", format!("Execution Already Exists: '{arn}'")));
+            "StartSyncExecution" => return self.start_exec(r, true),
+            "CreateActivity" => {
+                let n = need(r, "name")?;
+                let a = activity_arn(n);
+                if self.activities.contains_key(&a) {
+                    return Err(err("ActivityAlreadyExists", format!("Activity Already Exists: '{a}'")));
                 }
-                let input: Value = serde_json::from_str(r["input"].as_str().unwrap_or("{}")).map_err(|e| err("InvalidExecutionInput", e.to_string()))?;
-                let start = epoch();
-                self.execs.insert(arn.clone(), Exec { machine: a.into(), name, status: "RUNNING", start, stop: None, input: input.clone(), output: None, error: None,
-                    history: vec![json!({"timestamp": start, "type": "ExecutionStarted", "id": 1, "previousEventId": 0,
-                                         "executionStartedEventDetails": {"input": input.to_string(), "roleArn": m.role}})]});
-                return Ok((json!({"executionArn": arn, "startDate": start}), Some(arn)));
+                let created = epoch();
+                self.activities.insert(a.clone(), Activity { name: n.into(), created, desc: r["description"].as_str().unwrap_or("").into(), queue: vec![] });
+                json!({"activityArn": a, "creationDate": created})
             }
+            "DescribeActivity" => {
+                let a = need(r, "activityArn")?;
+                let x = self.activities.get(a).ok_or_else(|| not_found("Activity", a))?;
+                json!({"activityArn": a, "name": x.name, "creationDate": x.created, "description": x.desc})
+            }
+            "ListActivities" => json!({"activities": self.activities.iter()
+                .map(|(a, x)| json!({"activityArn": a, "name": x.name, "creationDate": x.created})).collect::<Vec<_>>()}),
+            "DeleteActivity" => {
+                let a = need(r, "activityArn")?;
+                if self.activities.remove(a).is_none() {
+                    return Err(err("ActivityDoesNotExist", format!("Activity Does Not Exist: '{a}'")));
+                }
+                json!({})
+            }
+            "GetActivityTask" => {
+                // Prune expired tokens, then pop the oldest live queued task. An empty result means "poll again";
+                // main.rs long-polls up to 60s (AWS: 65s) before answering with the empty strings.
+                let a = need(r, "activityArn")?;
+                let Some(x) = self.activities.get_mut(a) else { return Err(not_found("Activity", a)) };
+                x.queue.retain(|(t, _)| self.waiting.contains_key(t));
+                if !x.queue.is_empty() {
+                    let (tok, input) = x.queue.remove(0);
+                    json!({"taskToken": tok, "input": input.to_string()})
+                } else {
+                    json!({"taskToken": "", "input": ""})
+                }
+            }
+            "StartExecution" => return self.start_exec(r, false),
             "DescribeExecution" => {
                 let a = need(r, "executionArn")?;
                 Self::exec_json(a, self.execs.get(a).ok_or_else(|| not_found("Execution", a))?)
@@ -878,18 +994,26 @@ impl Sfn {
             }
             "StopExecution" => {
                 let a = need(r, "executionArn")?;
-                let x = self.execs.get_mut(a).ok_or_else(|| not_found("Execution", a))?;
-                if x.status == "RUNNING" {
-                    x.status = "ABORTED";
-                    x.stop = Some(epoch());
-                    x.error = r["error"].as_str().map(|e| (e.to_string(), r["cause"].as_str().unwrap_or("").to_string()));
-                    let a2 = a;
-                    for (tok, w) in self.waiting.split_off(&String::new()).into_iter().filter(|(_, w)| w.exec == a2) {
-                        let _ = w.tx.send(TaskOutcome::Err("States.Timeout".into(), "execution was stopped while waiting for the task token".into()));
-                        self.done.insert(tok);
+                let (was_running, stop) = {
+                    let x = self.execs.get_mut(a).ok_or_else(|| not_found("Execution", a))?;
+                    let r_now = x.status == "RUNNING";
+                    if r_now {
+                        x.status = "ABORTED";
+                        x.stop = Some(epoch());
+                        x.error = r["error"].as_str().map(|e| (e.to_string(), r["cause"].as_str().unwrap_or("").to_string()));
+                    }
+                    (r_now, x.stop)
+                };
+                if was_running {
+                    let tokens: Vec<String> = self.waiting.iter().filter(|(_, w)| w.exec == a).map(|(k, _)| k.clone()).collect();
+                    for tok in tokens {
+                        if let Some(w) = self.waiting.remove(&tok) {
+                            let _ = w.tx.send(TaskOutcome::Err("States.Timeout".into(), "execution was stopped while waiting for the task token".into()));
+                            self.remember_done(&tok);
+                        }
                     }
                 }
-                json!({"stopDate": x.stop})
+                json!({"stopDate": stop})
             }
             "GetExecutionHistory" => {
                 let a = need(r, "executionArn")?;
@@ -929,6 +1053,25 @@ impl Sfn {
         Ok((v, None))
     }
 
+    fn start_exec(&mut self, r: &Value, sync: bool) -> Result<(Value, Option<String>), ApiErr> {
+        let a = need(r, "stateMachineArn")?;
+        let m = self.machines.get(a).ok_or_else(|| not_found("StateMachine", a))?;
+        if sync && m.ty != "EXPRESS" {
+            return Err(err("ValidationException", "StartSyncExecution is only available for EXPRESS state machines"));
+        }
+        let name = r["name"].as_str().map_or_else(|| uuid::Uuid::new_v4().to_string(), String::from);
+        let arn = format!("arn:aws:states:{}:{ACCOUNT}:execution:{}:{name}", *REGION, m.name);
+        if self.execs.contains_key(&arn) {
+            return Err(err("ExecutionAlreadyExists", format!("Execution Already Exists: '{arn}'")));
+        }
+        let input: Value = serde_json::from_str(r["input"].as_str().unwrap_or("{}")).map_err(|e| err("InvalidExecutionInput", e.to_string()))?;
+        let start = epoch();
+        self.execs.insert(arn.clone(), Exec { machine: a.into(), name, status: "RUNNING", start, stop: None, input: input.clone(), output: None, error: None,
+            history: vec![json!({"timestamp": start, "type": "ExecutionStarted", "id": 1, "previousEventId": 0,
+                                 "executionStartedEventDetails": {"input": input.to_string(), "roleArn": m.role}})]});
+        Ok((json!({"executionArn": arn, "startDate": start}), Some(arn)))
+    }
+
     fn token_err(&self, t: &str) -> ApiErr {
         if self.done.contains(t) {
             err("TaskTimedOut", format!("Task Timed Out: '{t}' has already been resolved"))
@@ -949,20 +1092,64 @@ impl Sfn {
     }
 
     pub fn admin(&self) -> Value {
-        self.machines
+        let mut out: Vec<Value> = self.machines
             .iter()
             .map(|(a, m)| {
                 let rows: Vec<Value> = self.execs.iter().filter(|(_, x)| x.machine == *a).rev().take(100)
                     .map(|(_, x)| json!([x.name, x.status, x.output.as_ref().map(Value::to_string).or(x.error.as_ref().map(|e| format!("{}: {}", e.0, e.1)))])).collect();
                 json!({"name": m.name, "count": rows.len(), "sub": format!("{} · {}", m.ty, a), "cols": ["실행", "상태", "결과"], "rows": rows})
             })
-            .collect()
+            .collect();
+        if !self.activities.is_empty() {
+            out.push(json!({"name": "activities", "count": self.activities.len(), "sub": "GetActivityTask 작업자 대기",
+                "cols": ["이름", "대기 중"], "rows": self.activities.values().map(|a| json!([a.name, a.queue.len()])).collect::<Vec<_>>()}));
+        }
+        out.into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn express_and_activity_ops() {
+        let mut s = Sfn::default();
+        let def = |res: &str| format!(r#"{{"StartAt":"A","States":{{"A":{{"Type":"Task","Resource":"{res}","Next":"B"}},"B":{{"Type":"Succeed"}}}}}}"#);
+        let mut create = |ty: &str, d: &str| s.handle("CreateStateMachine", &json!({"name": "m", "definition": d, "roleArn": "r", "type": ty}));
+        // Express definitions cannot carry .sync, .waitForTaskToken or activity resources
+        assert!(create("EXPRESS", &def("arn:aws:states:::lambda:invoke.sync")).is_err());
+        assert!(create("EXPRESS", &def("arn:aws:lambda:...:f.waitForTaskToken")).is_err());
+        assert!(create("EXPRESS", &def("arn:aws:states:us-east-1:000000000000:activity:a")).is_err());
+        assert!(create("EXPRESS", &def("arn:aws:states:::lambda:invoke")).is_ok());
+        // StartSyncExecution only works on EXPRESS machines (m is EXPRESS, m2 is STANDARD)
+        s.handle("CreateStateMachine", &json!({"name": "m2", "definition": def("arn:aws:states:::lambda:invoke"), "roleArn": "r"})).unwrap();
+        assert_eq!(s.handle("StartSyncExecution", &json!({"stateMachineArn": machine_arn("m2")})).unwrap_err().code, "ValidationException");
+        assert!(s.handle("StartSyncExecution", &json!({"stateMachineArn": machine_arn("m")})).is_ok());
+        // activity CRUD
+        let (v, _) = s.handle("CreateActivity", &json!({"name": "act", "description": "d"})).unwrap();
+        let a = v["activityArn"].as_str().unwrap().to_string();
+        assert_eq!(a, activity_arn("act"));
+        assert!(s.handle("CreateActivity", &json!({"name": "act"})).is_err());
+        let (d, _) = s.handle("DescribeActivity", &json!({"activityArn": a})).unwrap();
+        assert_eq!(d["name"], "act");
+        assert_eq!(d["description"], "d");
+        assert!(s.handle("ListActivities", &json!({})).unwrap().0["activities"].as_array().unwrap().len() == 1);
+        // a queued task only surfaces while its token is live in the waiting map
+        s.enqueue_activity(&a, "dead", json!({"x": 1}));
+        let empty = s.handle("GetActivityTask", &json!({"activityArn": a})).unwrap().0;
+        assert_eq!(empty["taskToken"], "");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        s.waiting.insert("live".into(), Wait { exec: "e".into(), deadline: i64::MAX, hb_interval: None, heartbeat: None, tx });
+        s.enqueue_activity(&a, "live", json!({"x": 2}));
+        let got = s.handle("GetActivityTask", &json!({"activityArn": a, "workerName": "w"})).unwrap().0;
+        assert_eq!(got["taskToken"], "live");
+        assert_eq!(got["input"], r#"{"x":2}"#);
+        // deleting twice fails
+        s.handle("DeleteActivity", &json!({"activityArn": a})).unwrap();
+        assert_eq!(s.handle("DeleteActivity", &json!({"activityArn": a})).unwrap_err().code, "ActivityDoesNotExist");
+        assert_eq!(s.handle("GetActivityTask", &json!({"activityArn": a})).unwrap_err().code, "ActivityDoesNotExist");
+    }
 
     #[test]
     fn paths_and_templates() {

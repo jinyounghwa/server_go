@@ -683,14 +683,41 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<std:
             json_reply("events", r)
         }
         (Svc::Json("states", op), None) => {
-            let r = serde_json::from_slice::<Value>(&body).map_err(|e| err("SerializationException", e.to_string())).and_then(|j| {
-                let (v, start) = app.sfn.lock().unwrap().handle(&op, &j)?;
-                if let Some(exec) = start {
+            let j = match serde_json::from_slice::<Value>(&body) {
+                Err(e) => return json_reply("states", Err(err("SerializationException", e.to_string()))),
+                Ok(j) => j,
+            };
+            let handled = app.sfn.lock().unwrap().handle(&op, &j);
+            let (mut v, start) = match handled {
+                Ok(x) => x,
+                Err(e) => return json_reply("states", Err(e)),
+            };
+            if let Some(exec) = start {
+                if op == "StartSyncExecution" {
+                    // Express sync: the execution runs inline and the reply carries the final state.
+                    sfn::run(app.clone(), exec.clone()).await;
+                    v = app.sfn.lock().unwrap().sync_result(&exec);
+                } else {
                     tokio::spawn(sfn::run(app.clone(), exec));
                 }
-                Ok(v)
-            });
-            json_reply("states", r)
+            }
+            if op == "GetActivityTask" && v["taskToken"].as_str().is_some_and(|t| t.is_empty()) {
+                // Long poll: an empty taskToken waits up to 60s (AWS: 65s) for a task to be queued.
+                let arn = j["activityArn"].as_str().unwrap_or("").to_string();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    match app.sfn.lock().unwrap().handle("GetActivityTask", &json!({"activityArn": arn})) {
+                        Ok((t, _)) if t["taskToken"].as_str().is_some_and(|t| !t.is_empty()) => {
+                            v = t;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => break, // the activity vanished while polling
+                    }
+                }
+            }
+            json_reply("states", Ok(v))
         }
         (Svc::Json("cognito-idp", op), None) => {
             let mut j = match serde_json::from_slice::<Value>(&body) {

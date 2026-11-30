@@ -4525,6 +4525,75 @@ def test_sns_http_and_api_destinations():
     srv.shutdown()
 
 
+
+def test_sfn_express_and_activity():
+    from botocore.config import Config
+    # botocore prefixes "sync-" onto the host for StartSyncExecution (AWS sync endpoint); the local
+    # emulator lives at one host, so the injection is disabled for this client.
+    sfn = boto3.client("stepfunctions", config=Config(inject_host_prefix=False), **kw)
+    role = "arn:aws:iam::000000000000:role/x"
+    express_def = json.dumps({"StartAt": "A", "States": {
+        "A": {"Type": "Pass", "Next": "B"},
+        "B": {"Type": "Pass", "ResultPath": "$.doubled", "Result": 2, "End": True}}})
+    e = sfn.create_state_machine(name=f"expr{run}", definition=express_def, roleArn=role, type="EXPRESS")["stateMachineArn"]
+    # Express definitions with .sync / .waitForTaskToken / activities are refused at creation
+    bad = lambda res: json.dumps({"StartAt": "A", "States": {"A": {"Type": "Task", "Resource": res, "End": True}}})
+    assert code(sfn.create_state_machine, name=f"exprbad{run}", definition=bad("arn:aws:states:::lambda:invoke.sync"),
+                roleArn=role, type="EXPRESS") == "InvalidDefinition"
+    assert code(sfn.create_state_machine, name=f"exprbad{run}", definition=bad("arn:aws:states:::sns:publish.waitForTaskToken"),
+                roleArn=role, type="EXPRESS") == "InvalidDefinition"
+    # StartSyncExecution answers inline with the final state
+    r = sfn.start_sync_execution(stateMachineArn=e, input=json.dumps({"n": 5}))
+    assert r["status"] == "SUCCEEDED", r
+    assert json.loads(r["output"]) == {"n": 5, "doubled": 2}, r
+    assert "stopDate" in r and "startDate" in r
+    # a failing Express run reports the state error inline
+    bad_sm = sfn.create_state_machine(name=f"exprfail{run}", definition=json.dumps(
+        {"StartAt": "A", "States": {"A": {"Type": "Fail", "Error": "Custom", "Cause": "boom"}}}), roleArn=role, type="EXPRESS")["stateMachineArn"]
+    r2 = sfn.start_sync_execution(stateMachineArn=bad_sm)
+    assert r2["status"] == "FAILED" and r2["error"] == "Custom" and r2["cause"] == "boom", r2
+    # StartSyncExecution on a STANDARD machine is refused
+    std = sfn.create_state_machine(name=f"std{run}", definition=express_def, roleArn=role)["stateMachineArn"]
+    assert code(sfn.start_sync_execution, stateMachineArn=std) == "ValidationException"
+
+    # --- Activity: a worker picks the task up and resolves it with the task token ---
+    act = sfn.create_activity(name=f"work{run}")["activityArn"]
+    assert sfn.describe_activity(activityArn=act)["name"] == f"work{run}"
+    assert any(a["activityArn"] == act for a in sfn.list_activities()["activities"])
+    act_def = json.dumps({"StartAt": "A", "States": {"A": {"Type": "Task", "Resource": act, "TimeoutSeconds": 30, "End": True}}})
+    sm = sfn.create_state_machine(name=f"actsf{run}", definition=act_def, roleArn=role)["stateMachineArn"]
+    ex = sfn.start_execution(stateMachineArn=sm, input=json.dumps({"job": "build"}))["executionArn"]
+    t = sfn.get_activity_task(activityArn=act, workerName=f"worker-{run}")  # long-poll until the task is queued
+    assert t["taskToken"], t
+    assert json.loads(t["input"]) == {"job": "build"}, t
+    sfn.send_task_success(taskToken=t["taskToken"], output=json.dumps({"done": True}))
+    for _ in range(100):
+        d = sfn.describe_execution(executionArn=ex)
+        if d["status"] != "RUNNING":
+            break
+        time.sleep(0.1)
+    assert d["status"] == "SUCCEEDED" and json.loads(d["output"]) == {"done": True}, d
+
+    # a worker failure fails the execution with the reported error
+    ex2 = sfn.start_execution(stateMachineArn=sm, input=json.dumps({"job": "break"}))["executionArn"]
+    t2 = sfn.get_activity_task(activityArn=act)
+    assert t2["taskToken"] and json.loads(t2["input"]) == {"job": "break"}
+    sfn.send_task_failure(taskToken=t2["taskToken"], error="WorkerError", cause="unable")
+    for _ in range(100):
+        d2 = sfn.describe_execution(executionArn=ex2)
+        if d2["status"] != "RUNNING":
+            break
+        time.sleep(0.1)
+    assert d2["status"] == "FAILED" and d2["error"] == "WorkerError", d2
+    # unknown activity arns are refused
+    assert code(sfn.get_activity_task, activityArn="arn:aws:states:us-east-1:000000000000:activity/missing") == "ActivityDoesNotExist"
+    assert code(sfn.delete_activity, activityArn="arn:aws:states:us-east-1:000000000000:activity/missing") == "ActivityDoesNotExist"
+
+    sfn.delete_activity(activityArn=act)
+    for x in (e, bad_sm, std, sm):
+        sfn.delete_state_machine(stateMachineArn=x)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
