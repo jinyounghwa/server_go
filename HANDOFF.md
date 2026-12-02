@@ -32,7 +32,8 @@
 ### 사용자 장비와 한도
 - **맥 경량화.** 맥에서 `cargo build`, `npm install`을 하지 않는다. `core/target`, `node_modules` 같은 빌드 산출물은 우분투에만 둔다. 실수로 만들었으면 바로 지운다.
 - **우분투 한도.** 작업당 RAM 8 GiB, CPU 8스레드(`-j 8`, `nice -n 10`), 스왑 금지, GPU 80°C 금지, 전력 제한 180 W는 바꾸지 않는다. **한도를 넘을 것 같으면 먼저 사용자에게 묻는다.** 더 큰 LLM 모델도 금지(VRAM 한계).
-- **우분투 전원.** 시작할 때 `python3 tools/ubuntu_power.py wake --wait`로 켠다. 끝날 때는 남은 프로세스와 컨테이너가 0개인지 확인하고 `python3 tools/ubuntu_power.py off`로 끈다. 끄기에서 "Access denied" 문구가 나와도 `status`가 OFFLINE이면 꺼진 것이다.
+- **우분투 전원.** 시작할 때 `python3 tools/ubuntu_power.py wake --wait`로 켠다. 끝날 때는 남은 프로세스와 컨테이너가 0개인지 확인한다. **2026-12-02부터 우분투를 끄지 않는다**(사용자 지시, SO-ARM101 로봇팔 연결 예정 — 학습 대기열이 밤새 돌 수 있음). 끄는 것은 사용자가 요청할 때만 `python3 tools/ubuntu_power.py off`.
+- **로봇팔과 우분투 공유.** SO-ARM101 작업이 같은 우분투에서 돈다. 시작 전에 `ROBOT_PLAN.md` 1절 확인 명령을 돌리고, 학습·로봇 프로세스가 있으면 cargo 빌드·SDK 스위트·컨테이너 테스트를 미룬다. 로봇 학습 중에는 Ollama가 꺼져 있을 수 있다(에이전트 기능은 규칙 기반 폴백으로 동작해야 정상). 끄기에서 "Access denied" 문구가 나와도 `status`가 OFFLINE이면 꺼진 것이다.
 - **원격 pkill.** `pkill -f "target/[r]elease/rocalcloud$"` 형태로만 쓴다. 그냥 패턴을 쓰면 ssh 셸 자신이 죽는다. 출력을 파싱할 때는 `LC_ALL=C`를 붙인다(우분투 로케일이 한국어).
 
 ### 보안 기본값 (절대 풀지 않음)

@@ -178,3 +178,7 @@ Status as of **2026-11-21**: `[x]` completed, `[~]` partially implemented or int
 8. Multi-SDK compatibility suites, packaging, security hardening & public release
 
 Each stage was structured as an independent sprint so the emulator remained usable at every milestone.
+
+## 7. Shared Hardware: SO-ARM101 Robot Arm (from 2026-12)
+
+The Ubuntu build/verification PC also hosts an SO-ARM101 arm (LeRobot). The robot plan, the GPU/CPU sharing rules (the local LLM and robot training cannot hold VRAM at the same time; no builds during live teleoperation), and an optional experiment that uses rocalcloud as the robot's local backend (S3 episodes, Kinesis telemetry, Step Functions pipeline) are in `ROBOT_PLAN.md`. The emulator must not become a dependency of the robot control loop.
