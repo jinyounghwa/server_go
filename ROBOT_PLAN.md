@@ -23,14 +23,14 @@ SO-ARM101(리더 1 + 팔로워 1, Feetech STS3215)이 이번 주(12-06 무렵) �
 
 | # | 항목 | 확인 결과 | 필요한 승인 |
 |---|---|---|---|
-| P1 | 사용자를 `dialout` 그룹에 추가 | 없음 (`groups`에 dialout 없음) | /etc 변경, **사용자 승인** |
-| P2 | `lerobot[feetech]` 설치(`scservo_sdk`) + `license_audit.py` | 미설치 | 새 패키지, **사용자 승인** |
-| P3 | udev 고정 이름 `/dev/so101_leader`·`/dev/so101_follower`·`/dev/cam_top`·`/dev/cam_wrist` | 규칙 없음 | 시리얼 번호는 도착 후에만 알 수 있음, 설치는 **사용자 승인** |
-| P4 | `ffmpeg` 설치(torchcodec 디코딩, 지금은 pyav 대체) | 없음 | apt, **사용자 승인** |
+| P1 | 사용자를 `dialout` 그룹에 추가 | ✅ 12-02 (`video`도 추가, 새 로그인부터 적용) | 승인됨 |
+| P2 | `lerobot[feetech]==0.7.0` 설치 + `license_audit.py` | ✅ 12-02. 0.7.0은 `scservo_sdk` 대신 `rustypot` 1.16.0(Apache-2.0)과 `pyserial` 3.5를 쓴다. `FeetechMotorsBus` 정상 import | 승인됨 |
+| P3 | udev 고정 이름 `/dev/so101_leader`·`/dev/so101_follower`·`/dev/cam_top`·`/dev/cam_wrist` | ⚠️ 틀·설치 스크립트 준비(`so101/udev/install.sh`, 치환 시험 통과). 시리얼은 도착 후 | 설치 때 확인 |
+| P4 | `ffmpeg` 설치(torchcodec 디코딩) | ✅ 12-02 ffmpeg 8.0.1, torchcodec 동작. 실측(640×480 AV1 1200프레임): 순차 디코딩 torchcodec 1.48 ms/프레임 vs pyav 0.90 ms/프레임, torchcodec 임의 접근 3.04 ms/프레임 → **학습 백엔드는 실데이터 학습 속도로 비교한 뒤 정한다**(그 전까지 `pyav` 유지) | 승인됨 |
 | P5 | 카메라 2대(UVC, 640×480@30 MJPG) | `/dev/video*` 없음 | 구입 여부 확인 |
-| P6 | `config/robot.yaml`·`config/safety.yaml`·`config/cameras.yaml` | 없음 | 승인 불필요 (작성만) |
+| P6 | `config/robot.yaml`·`config/safety.yaml`·`config/cameras.yaml` | ✅ 12-02 `~/work/projects/so101/config/` (맥 원본 `~/Documents/conect_ubt/so101`) | - |
 
-P1·P2·P4는 로봇이 없어도 지금 할 수 있다. 사용자가 승인하면 바로 한다.
+남은 것: P3(시리얼 필요), P5(카메라).
 
 ---
 
@@ -60,16 +60,18 @@ ssh ubuntu 'python3 ~/work/scripts/trainq.py list | head; pgrep -af "lerobot|rer
 
 | # | 할 일 | 승인 | 완료 기준 |
 |---|---|---|---|
-| 2-1 | P1 dialout, P2 feetech + 라이선스 점검, P4 ffmpeg | 사용자 | `groups`에 dialout, `import scservo_sdk` 성공, `license_audit.py` 통과, torchcodec 디코딩 확인 |
-| 2-2 | `config/*.yaml` 3개와, 이 파일로 LeRobot 명령줄(`--robot.cameras` JSON 포함)을 만드는 래퍼 작성 | - | mock 로봇에서 래퍼로 `record` 성공 |
-| 2-3 | `safety.py`: 관절 한도 클램프, 한 주기 최대 변화량 8°, 작업 공간 상자, 비상 정지 시 토크 해제 — mock에서 테스트 | - | `pytest test_safety.py` 통과(한도 밖 명령이 잘리는지, 큰 점프가 나눠지는지) |
-| 2-4 | 도착 당일 리허설: mock으로 3절 순서 그대로 한 번 | - | 막힌 곳 목록 |
-| 2-5 | `robot-prebuy-sim/serial_cam_doctor.py --simulate` 재실행 | - | 권한 항목 통과 |
+| 2-1 ✅ | P1 dialout, P2 feetech + 라이선스 점검, P4 ffmpeg | 승인됨 | 위 표 참고 |
+| 2-2 ✅ | `config/*.yaml` 3개 + 실행기 `so101.py`(yaml → LeRobot 명령줄 → `run-limited.sh`+`lerobot_cli.py`, `--mock`/`--dry-run`/`--no-cam`) | - | mock으로 teleoperate·record·replay 성공. 실물 명령(calibrate·teleoperate·record)은 LeRobot이 전부 파싱하고 포트 연결 단계에서만 실패(하드웨어 없음, 예상대로) |
+| 2-3 ✅ | 안전 계층: LeRobot 플러그인 `--robot.type=so101_safe`(관절 한도 클램프) + LeRobot 내장 `max_relative_target=8`·`disable_torque_on_disconnect` | - | `test_safety.py` 통과: 클램프, 실제 `send_action` 경로(가짜 시리얼 버스로 한도→주기당 8° 순서 확인), 종료 시 토크 해제, yaml→명령줄→draccus 파싱. **작업 공간 상자는 미구현**(순기구학 필요, 관절 한도로 먼저 막음) |
+| 2-4 ✅ | 도착 당일 리허설: mock으로 조작→녹화 2개→재생 | - | 막힌 곳 1개 찾아 고침: `record`는 `--fps`가 아니라 `--dataset.fps` |
+| 2-5 ✅ | `robot-prebuy-sim/serial_cam_doctor.py --simulate` 재실행 | - | `ready_for_lerobot: true` (시뮬레이션 기준) |
 | 2-6 | 판매처에 확인: 모터 ID·통신속도 설정 여부, 리더/팔로워 표시, 전원 어댑터(5 V/12 V) | 사용자 | 답변 기록 |
 
 ---
 
 ## 3. 도착 당일 (D0, 사람이 옆에서, 약 1~2시간)
+
+명령은 `~/work/projects/so101/README.md` "도착 당일"에 복사해 쓸 수 있게 정리돼 있다(`so101.py`가 yaml에서 포트·한도·카메라를 넣는다).
 
 순서를 바꾸지 않는다. 각 단계에서 막히면 거기서 멈추고 기록한다.
 
@@ -160,6 +162,7 @@ rocalcloud를 **로봇 작업의 로컬 백엔드**로 쓰는 실험이다. 실�
 | 날짜 | 단계 | 결과 | 숫자(성공률·Hz·VRAM·온도) | 메모 |
 |---|---|---|---|---|
 | 2026-12-02 | 계획 작성 | 사전 점검: dialout·feetech·udev·ffmpeg·카메라 없음 | GPU 32°C 유휴 | |
+| 2026-12-02 | 도착 전 준비(2-1~2-5) | dialout·video, feetech(rustypot), ffmpeg, so101 프로젝트·안전 플러그인·리허설 | 모의 조작 루프 작업 평균 0.8 ms, RAM 최대 1.1 GiB, VRAM 0 | 남음: udev(시리얼), 카메라 |
 
 ---
 
