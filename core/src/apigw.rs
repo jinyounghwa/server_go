@@ -306,13 +306,7 @@ fn str_list(v: &Value) -> Vec<String> {
 // HTTP_PROXY target check at save time: only loopback http URIs (or URIs that still contain a
 // ${stageVariables.x} placeholder, re-checked after substitution at invoke time) are stored.
 fn loopback_uri(uri: &str) -> bool {
-    if uri.contains("${") {
-        return true;
-    }
-    let Some(rest) = uri.strip_prefix("http://") else { return false };
-    let authority = rest.split('/').next().unwrap_or("");
-    let Some((host, port)) = authority.rsplit_once(':') else { return false };
-    (host == "127.0.0.1" || host == "localhost") && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+    uri.contains("${") || crate::loopback_url(uri).is_some()
 }
 
 // Substitute ${stageVariables.x} in an integration URI.
@@ -329,13 +323,7 @@ fn sub_stage_vars(uri: &str, vars: &BTreeMap<String, String>) -> String {
 async fn http_proxy(
     uri: &str, method: &str, path: &str, query: &str, hdrs: &[(String, String)], body: &[u8],
 ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
-    let rest = uri.strip_prefix("http://").ok_or("HTTP_PROXY integration URI must use http://")?;
-    let authority = rest.split('/').next().unwrap_or("");
-    let (host, port) = authority.rsplit_once(':').ok_or("HTTP_PROXY URI needs a port")?;
-    if host != "127.0.0.1" && host != "localhost" {
-        return Err("HTTP_PROXY integration targets must be 127.0.0.1 or localhost".into());
-    }
-    let port: u16 = port.parse().map_err(|_| "bad HTTP_PROXY port")?;
+    let (host, port, _) = crate::loopback_url(uri).ok_or("HTTP_PROXY integration targets must be loopback http:// URLs")?;
     let mut req = format!("{method} {path}");
     if !query.is_empty() {
         req.push('?');
@@ -351,7 +339,7 @@ async fn http_proxy(
     req.push_str("\r\n");
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect((host, port)).await.map_err(|e| e.to_string())?;
+    let mut stream = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
     let io = async {
         stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
         stream.write_all(body).await.map_err(|e| e.to_string())?;
@@ -1553,6 +1541,8 @@ mod tests {
         assert!(gw.cors(&id).is_none());
 
         // HTTP_PROXY integrations: loopback only at save time
+        assert!(loopback_uri("http://localhost/x") && loopback_uri("http://127.0.0.1:8080"));
+        assert!(!loopback_uri("http://127.0.0.1@evil.example:80/") && !loopback_uri("http://127.0.0.1.evil.example/"));
         assert_eq!(gw.handle("POST", &format!("apis/{id}/integrations"), &json!({"integrationType": "HTTP_PROXY", "integrationUri": "http://example.com/x"})).unwrap_err().code, "BadRequestException");
         assert_eq!(gw.handle("POST", &format!("apis/{id}/integrations"), &json!({"integrationType": "HTTP_PROXY", "integrationUri": "https://127.0.0.1:80/x"})).unwrap_err().code, "BadRequestException");
         let (_, i) = gw.handle("POST", &format!("apis/{id}/integrations"), &json!({"integrationType": "HTTP_PROXY", "integrationUri": "http://${stageVariables.h}:${stageVariables.p}"})).unwrap();
