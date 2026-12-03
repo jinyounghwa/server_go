@@ -347,7 +347,7 @@ fn checks(app: &App, svc: &Svc, body: &[u8]) -> Vec<(String, String)> {
                     .or_else(|| j["Name"].as_str().map(|n| arn("secretsmanager", &format!("secret:{n}")))),
                 "ssm" => j["Name"].as_str().map(ssm::arn),
                 "logs" => j["logGroupName"].as_str().map(|g| arn("logs", &format!("log-group:{g}"))),
-                "states" => j["executionArn"].as_str().or(j["stateMachineArn"].as_str()).map(String::from),
+                "states" => j["executionArn"].as_str().or(j["stateMachineArn"].as_str()).or(j["mapRunArn"].as_str()).map(String::from),
                 "kms" => j["KeyId"].as_str().map(|k| if k.starts_with("arn:") { k.to_string() } else if k.starts_with("alias/") { arn("kms", k) } else { arn("kms", &format!("key/{k}")) }),
                 _ => None,
             };

@@ -4594,6 +4594,245 @@ def test_sfn_express_and_activity():
         sfn.delete_state_machine(stateMachineArn=x)
 
 
+def test_sfn_distributed_map():
+    sfn = boto3.client("stepfunctions", **kw)
+    role = "arn:aws:iam::000000000000:role/sfn-dmap"
+    b = f"dmap-{run}"
+    s3.create_bucket(Bucket=b)
+
+    def poll(ex_arn):
+        for _ in range(200):
+            d = sfn.describe_execution(executionArn=ex_arn)
+            if d["status"] != "RUNNING":
+                return d
+            time.sleep(0.05)
+        raise AssertionError(f"execution {ex_arn} timed out")
+
+    # 1. CSV 100 rows (10 bad, 90 ok), ToleratedFailurePercentage 20 -> SUCCEEDED + ResultWriter + MapRun APIs
+    csv_lines = ["id,n,bad"] + [f"{i},{i * 2},{'yes' if i % 10 == 0 else 'no'}" for i in range(100)]
+    s3.put_object(Bucket=b, Key="in/rows.csv", Body=("\n".join(csv_lines) + "\n").encode())
+
+    def make_csv_def(tol_pct):
+        return json.dumps({
+            "StartAt": "DistMap",
+            "States": {
+                "DistMap": {
+                    "Type": "Map",
+                    "MaxConcurrency": 10,
+                    "ToleratedFailurePercentage": tol_pct,
+                    "ItemReader": {
+                        "Resource": "arn:aws:states:::s3:getObject",
+                        "ReaderConfig": {"InputType": "CSV", "CSVHeaderLocation": "FIRST_ROW"},
+                        "Parameters": {"Bucket": b, "Key": "in/rows.csv"},
+                    },
+                    "ItemProcessor": {
+                        "ProcessorConfig": {"Mode": "DISTRIBUTED", "ExecutionType": "STANDARD"},
+                        "StartAt": "Check",
+                        "States": {
+                            "Check": {
+                                "Type": "Choice",
+                                "Choices": [{"Variable": "$.bad", "StringEquals": "yes", "Next": "FailRow"}],
+                                "Default": "OkRow",
+                            },
+                            "FailRow": {"Type": "Fail", "Error": "BadRow", "Cause": "row marked bad"},
+                            "OkRow": {"Type": "Pass", "Parameters": {"ok.$": "$.id"}, "End": True},
+                        },
+                    },
+                    "ResultWriter": {
+                        "Resource": "arn:aws:states:::s3:putObject",
+                        "Parameters": {"Bucket": b, "Prefix": "out"},
+                    },
+                    "End": True,
+                }
+            },
+        })
+
+    sm_ok = sfn.create_state_machine(name=f"dmap-ok-{run}", definition=make_csv_def(20), roleArn=role)["stateMachineArn"]
+    ex1 = sfn.start_execution(stateMachineArn=sm_ok)["executionArn"]
+    d1 = poll(ex1)
+    assert d1["status"] == "SUCCEEDED", d1
+    out1 = json.loads(d1["output"])
+    mr_arn = out1["MapRunArn"]
+    rw = out1["ResultWriterDetails"]
+    assert rw["Bucket"] == b and rw["Key"].startswith("out/") and rw["Key"].endswith("/manifest.json"), out1
+    manifest = json.loads(s3.get_object(Bucket=b, Key=rw["Key"])["Body"].read())
+    assert manifest["DestinationBucket"] == b and manifest["MapRunArn"] == mr_arn, manifest
+    succ_key = manifest["ResultFiles"]["SUCCEEDED"][0]["Key"]
+    fail_key = manifest["ResultFiles"]["FAILED"][0]["Key"]
+    succ_rows = json.loads(s3.get_object(Bucket=b, Key=succ_key)["Body"].read())
+    fail_rows = json.loads(s3.get_object(Bucket=b, Key=fail_key)["Body"].read())
+    assert len(succ_rows) == 90 and len(fail_rows) == 10, (len(succ_rows), len(fail_rows))
+    assert json.loads(succ_rows[0]["Output"]) == {"ok": "1"}, succ_rows[0]
+    assert fail_rows[0]["Error"] == "BadRow" and fail_rows[0]["Status"] == "FAILED", fail_rows[0]
+
+    mr = sfn.describe_map_run(mapRunArn=mr_arn)
+    assert mr["status"] == "SUCCEEDED" and mr["executionArn"] == ex1, mr
+    ic = mr["itemCounts"]
+    assert ic["succeeded"] == 90 and ic["failed"] == 10 and ic["total"] == 100, ic
+    runs = sfn.list_map_runs(executionArn=ex1)["mapRuns"]
+    assert len(runs) == 1 and runs[0]["mapRunArn"] == mr_arn, runs
+
+    # 2. Same definition with ToleratedFailurePercentage 5 -> FAILED with States.ExceedToleratedFailureThreshold
+    sm_fail = sfn.create_state_machine(name=f"dmap-fail-{run}", definition=make_csv_def(5), roleArn=role)["stateMachineArn"]
+    ex2 = sfn.start_execution(stateMachineArn=sm_fail)["executionArn"]
+    d2 = poll(ex2)
+    assert d2["status"] == "FAILED" and d2["error"] == "States.ExceedToleratedFailureThreshold", d2
+
+    # 3. JSON array reader (5 items) and listObjectsV2 reader (3 objects under prefix), no ResultWriter
+    s3.put_object(Bucket=b, Key="in/items.json", Body=json.dumps([{"v": i} for i in range(5)]).encode())
+    for k in ("list/a.txt", "list/b.txt", "list/c.txt", "other/d.txt"):
+        s3.put_object(Bucket=b, Key=k, Body=b"hi")
+
+    json_def = json.dumps({
+        "StartAt": "M",
+        "States": {
+            "M": {
+                "Type": "Map",
+                "ItemReader": {
+                    "Resource": "arn:aws:states:::s3:getObject",
+                    "ReaderConfig": {"InputType": "JSON"},
+                    "Parameters": {"Bucket": b, "Key": "in/items.json"},
+                },
+                "ItemProcessor": {
+                    "ProcessorConfig": {"Mode": "DISTRIBUTED"},
+                    "StartAt": "P",
+                    "States": {"P": {"Type": "Pass", "Parameters": {"got.$": "$.v"}, "End": True}},
+                },
+                "End": True,
+            }
+        },
+    })
+    sm_json = sfn.create_state_machine(name=f"dmap-json-{run}", definition=json_def, roleArn=role)["stateMachineArn"]
+    d3 = poll(sfn.start_execution(stateMachineArn=sm_json)["executionArn"])
+    assert d3["status"] == "SUCCEEDED" and json.loads(d3["output"]) == [{"got": i} for i in range(5)], d3
+
+    list_def = json.dumps({
+        "StartAt": "M",
+        "States": {
+            "M": {
+                "Type": "Map",
+                "ItemReader": {
+                    "Resource": "arn:aws:states:::s3:listObjectsV2",
+                    "Parameters": {"Bucket": b, "Prefix": "list/"},
+                },
+                "ItemProcessor": {
+                    "ProcessorConfig": {"Mode": "DISTRIBUTED"},
+                    "StartAt": "P",
+                    "States": {"P": {"Type": "Pass", "Parameters": {"k.$": "$.Key"}, "End": True}},
+                },
+                "End": True,
+            }
+        },
+    })
+    sm_list = sfn.create_state_machine(name=f"dmap-list-{run}", definition=list_def, roleArn=role)["stateMachineArn"]
+    d4 = poll(sfn.start_execution(stateMachineArn=sm_list)["executionArn"])
+    assert d4["status"] == "SUCCEEDED" and json.loads(d4["output"]) == [
+        {"k": "list/a.txt"}, {"k": "list/b.txt"}, {"k": "list/c.txt"}
+    ], d4
+
+    # 4. Non-distributed Map with ItemReader -> InvalidDefinition; ItemBatcher -> InvalidDefinition
+    bad_inline = json.dumps({
+        "StartAt": "M",
+        "States": {
+            "M": {
+                "Type": "Map",
+                "ItemReader": {"Resource": "arn:aws:states:::s3:listObjectsV2", "Parameters": {"Bucket": b}},
+                "ItemProcessor": {"StartAt": "P", "States": {"P": {"Type": "Pass", "End": True}}},
+                "End": True,
+            }
+        },
+    })
+    assert code(sfn.create_state_machine, name=f"dmap-bad1-{run}", definition=bad_inline, roleArn=role) == "InvalidDefinition"
+
+    bad_batcher = json.dumps({
+        "StartAt": "M",
+        "States": {
+            "M": {
+                "Type": "Map",
+                "ItemBatcher": {"MaxItemsPerBatch": 10},
+                "ItemProcessor": {
+                    "ProcessorConfig": {"Mode": "DISTRIBUTED"},
+                    "StartAt": "P",
+                    "States": {"P": {"Type": "Pass", "End": True}},
+                },
+                "End": True,
+            }
+        },
+    })
+    assert code(sfn.create_state_machine, name=f"dmap-bad2-{run}", definition=bad_batcher, roleArn=role) == "InvalidDefinition"
+
+    # 5. DescribeMapRun with unknown ARN -> ResourceNotFound
+    assert code(sfn.describe_map_run, mapRunArn="arn:aws:states:us-east-1:000000000000:mapRun:none/M:0000") == "ResourceNotFound"
+
+    for sm in (sm_ok, sm_fail, sm_json, sm_list):
+        sfn.delete_state_machine(stateMachineArn=sm)
+    for o in s3.list_objects_v2(Bucket=b).get("Contents", []):
+        s3.delete_object(Bucket=b, Key=o["Key"])
+    s3.delete_bucket(Bucket=b)
+
+
+def test_sfn_wait_paths():
+    from datetime import datetime, timezone
+    sfn = boto3.client("stepfunctions", **kw)
+    role = "arn:aws:iam::000000000000:role/sfn-wait"
+
+    def poll(ex_arn):
+        for _ in range(200):
+            d = sfn.describe_execution(executionArn=ex_arn)
+            if d["status"] != "RUNNING":
+                return d
+            time.sleep(0.05)
+        raise AssertionError(f"execution {ex_arn} timed out")
+
+    # 1. Timestamp (now + 2s) waits >= 1.5s
+    future_ts = datetime.fromtimestamp(time.time() + 2.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    sm_ts = sfn.create_state_machine(
+        name=f"wait-ts-{run}",
+        definition=json.dumps({"StartAt": "W", "States": {"W": {"Type": "Wait", "Timestamp": future_ts, "End": True}}}),
+        roleArn=role,
+    )["stateMachineArn"]
+    t0 = time.monotonic()
+    d = poll(sfn.start_execution(stateMachineArn=sm_ts, input=json.dumps({"ok": 1}))["executionArn"])
+    dt = time.monotonic() - t0
+    assert d["status"] == "SUCCEEDED" and dt >= 1.5, (d, dt)
+
+    # 2. TimestampPath
+    sm_tsp = sfn.create_state_machine(
+        name=f"wait-tsp-{run}",
+        definition=json.dumps({"StartAt": "W", "States": {"W": {"Type": "Wait", "TimestampPath": "$.until", "End": True}}}),
+        roleArn=role,
+    )["stateMachineArn"]
+    ts_p = datetime.fromtimestamp(time.time() + 1.2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    t0 = time.monotonic()
+    d = poll(sfn.start_execution(stateMachineArn=sm_tsp, input=json.dumps({"until": ts_p}))["executionArn"])
+    assert d["status"] == "SUCCEEDED" and (time.monotonic() - t0) >= 0.8, d
+
+    # 3. SecondsPath (1) and invalid SecondsPath (string -> States.Runtime)
+    sm_sp = sfn.create_state_machine(
+        name=f"wait-sp-{run}",
+        definition=json.dumps({"StartAt": "W", "States": {"W": {"Type": "Wait", "SecondsPath": "$.sec", "End": True}}}),
+        roleArn=role,
+    )["stateMachineArn"]
+    t0 = time.monotonic()
+    d = poll(sfn.start_execution(stateMachineArn=sm_sp, input=json.dumps({"sec": 1}))["executionArn"])
+    assert d["status"] == "SUCCEEDED" and (time.monotonic() - t0) >= 0.8, d
+    d_bad = poll(sfn.start_execution(stateMachineArn=sm_sp, input=json.dumps({"sec": "nope"}))["executionArn"])
+    assert d_bad["status"] == "FAILED" and d_bad["error"] == "States.Runtime", d_bad
+
+    # 4. Past Timestamp finishes immediately
+    sm_past = sfn.create_state_machine(
+        name=f"wait-past-{run}",
+        definition=json.dumps({"StartAt": "W", "States": {"W": {"Type": "Wait", "Timestamp": "2020-01-01T00:00:00Z", "End": True}}}),
+        roleArn=role,
+    )["stateMachineArn"]
+    t0 = time.monotonic()
+    d_past = poll(sfn.start_execution(stateMachineArn=sm_past)["executionArn"])
+    assert d_past["status"] == "SUCCEEDED" and (time.monotonic() - t0) < 1.0, d_past
+
+    for sm in (sm_ts, sm_tsp, sm_sp, sm_past):
+        sfn.delete_state_machine(stateMachineArn=sm)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

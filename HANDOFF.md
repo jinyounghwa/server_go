@@ -580,7 +580,7 @@ ssh ubuntu 'bash ~/work/projects/rocalcloud/tools/ubuntu_verify.sh'   # 큰 변�
   - 동기 실행 결과가 바로 와야 한다.
   - 작업자 스레드가 GetActivityTask로 받아 SendTaskSuccess를 보내면 실행이 끝나야 한다.
 
-## 39일차 (2027-01-02): Step Functions 분산 Map·Wait 정확도
+## 39일차 (2027-01-02): Step Functions 분산 Map·Wait 정확도 ✅ (2026-12-03, agy 코딩·Claude 검토)
 - Map 상태의 `ItemReader`를 넣는다. 원본은 로컬 S3 JSON 배열, CSV(헤더 있음), `ListObjectsV2`다.
 - `ResultWriter`는 S3에 결과 JSON을 쓴다. `MaxConcurrency`는 지킨다. 자식 실행은 내부에서 돌리고 `ListMapRuns`, `DescribeMapRun`을 넣는다.
 - `ToleratedFailurePercentage`와 `ToleratedFailureCount`도 넣는다.

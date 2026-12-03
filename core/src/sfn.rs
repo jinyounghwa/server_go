@@ -31,11 +31,28 @@ struct Exec {
     error: Option<(String, String)>,
     history: Vec<Value>,
 }
+struct MapRun {
+    execution_arn: String,
+    state_machine_arn: String,
+    status: &'static str,
+    start: f64,
+    stop: Option<f64>,
+    max_concurrency: u64,
+    tolerated_failure_percentage: f64,
+    tolerated_failure_count: u64,
+    pending: u64,
+    running: u64,
+    succeeded: u64,
+    failed: u64,
+    total: u64,
+    results_written: u64,
+}
 
 #[derive(Default)]
 pub struct Sfn {
     machines: BTreeMap<String, Machine>,
     execs: BTreeMap<String, Exec>,
+    map_runs: Vec<(String, MapRun)>,
     // Task tokens paused at a .waitForTaskToken integration. ponytail: memory only,
     // a restart forgets them (the paired executions fail with States.Timeout at their deadline).
     waiting: BTreeMap<String, Wait>,
@@ -83,6 +100,236 @@ fn express_forbidden(def: &str) -> Option<String> {
     let mut out = None;
     walk(&serde_json::from_str::<Value>(def).unwrap_or_default(), &mut out);
     out
+}
+
+fn is_distributed_map(st: &Value) -> bool {
+    st["ItemProcessor"]["ProcessorConfig"]["Mode"].as_str() == Some("DISTRIBUTED")
+}
+
+// Validate Map states recursively (including inside Parallel Branches and nested ItemProcessors).
+fn validate_map_def(v: &Value) -> Result<(), ApiErr> {
+    if let Some(states) = v["States"].as_object() {
+        for (name, st) in states {
+            if st["Type"].as_str() == Some("Map") {
+                let dist = is_distributed_map(st);
+                if st.get("ItemBatcher").is_some() {
+                    if dist {
+                        return Err(err("InvalidDefinition", "ItemBatcher is not supported locally"));
+                    }
+                    return Err(err("InvalidDefinition", format!("Map state '{name}' uses ItemBatcher without DISTRIBUTED mode")));
+                }
+                if !dist {
+                    for f in ["ItemReader", "ResultWriter", "ToleratedFailurePercentage", "ToleratedFailureCount"] {
+                        if st.get(f).is_some() {
+                            return Err(err("InvalidDefinition", format!("Map state '{name}' uses {f} without DISTRIBUTED mode")));
+                        }
+                    }
+                }
+                if let Some(ip) = st.get("ItemProcessor").or(st.get("Iterator")) {
+                    validate_map_def(ip)?;
+                }
+            } else if st["Type"].as_str() == Some("Parallel") {
+                for b in st["Branches"].as_array().into_iter().flatten() {
+                    validate_map_def(b)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Failure threshold rule: (ToleratedFailureCount set && F > count) || (ToleratedFailurePercentage set && F*100 > pct*N) || (neither set && F > 0).
+// ponytail: AWS aborts remaining items immediately once the threshold is exceeded; locally all items run to completion.
+fn exceeds_failure_threshold(failed: usize, total: usize, count: Option<u64>, pct: Option<f64>) -> bool {
+    let over_count = count.is_some_and(|c| (failed as u64) > c);
+    let over_pct = pct.is_some_and(|p| (failed as f64) * 100.0 > p * (total as f64));
+    let default_fail = count.is_none() && pct.is_none() && failed > 0;
+    over_count || over_pct || default_fail
+}
+
+fn parse_csv_rows(src: &str) -> Result<Vec<Vec<String>>, Fail> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else {
+            match c {
+                '"' if !field_started => {
+                    in_quotes = true;
+                    field_started = true;
+                }
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                    field_started = false;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                    field_started = false;
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                    field_started = false;
+                }
+                _ => {
+                    field.push(c);
+                    field_started = true;
+                }
+            }
+        }
+    }
+    if in_quotes {
+        return Err(fail("States.ItemReaderFailed", "Unterminated quoted field in CSV"));
+    }
+    if field_started || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn parse_csv(src: &str, given_headers: Option<&[String]>) -> Result<Vec<Value>, Fail> {
+    let mut rows = parse_csv_rows(src)?;
+    while rows.last().is_some_and(|r| r.len() == 1 && r[0].is_empty()) {
+        rows.pop();
+    }
+    let (headers, data_rows): (Vec<String>, &[Vec<String>]) = match given_headers {
+        Some(h) => {
+            if h.is_empty() {
+                return Err(fail("States.ItemReaderFailed", "CSVHeaders must be non-empty when CSVHeaderLocation is GIVEN"));
+            }
+            (h.to_vec(), &rows[..])
+        }
+        None => {
+            if rows.is_empty() {
+                return Ok(vec![]);
+            }
+            (rows[0].clone(), &rows[1..])
+        }
+    };
+    let mut out = Vec::with_capacity(data_rows.len());
+    for (idx, r) in data_rows.iter().enumerate() {
+        if r.len() != headers.len() {
+            return Err(fail(
+                "States.ItemReaderFailed",
+                format!("CSV row {} has {} fields, expected {}", idx + 1, r.len(), headers.len()),
+            ));
+        }
+        let mut obj = Map::new();
+        for (h, v) in headers.iter().zip(r.iter()) {
+            obj.insert(h.clone(), Value::String(v.clone()));
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(out)
+}
+
+fn read_items(app: &App, reader: &Value, eff: &Value, ctx: &Value) -> Result<Vec<Value>, Fail> {
+    let res = reader["Resource"].as_str().unwrap_or("");
+    let p = match reader.get("Parameters") {
+        Some(pp) => template(pp, eff, ctx)?,
+        None => json!({}),
+    };
+    let cfg = &reader["ReaderConfig"];
+    let mut items = match res {
+        "arn:aws:states:::s3:getObject" => {
+            let bucket = p["Bucket"].as_str().ok_or_else(|| fail("States.ItemReaderFailed", "ItemReader Parameters.Bucket is required"))?;
+            let key = p["Key"].as_str().ok_or_else(|| fail("States.ItemReaderFailed", "ItemReader Parameters.Key is required"))?;
+            let bytes = app.s3.lock().unwrap().object(bucket, key)
+                .ok_or_else(|| fail("States.ItemReaderFailed", format!("S3 object not found: s3://{bucket}/{key}")))?;
+            match cfg["InputType"].as_str().unwrap_or("") {
+                "JSON" => {
+                    let v: Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| fail("States.ItemReaderFailed", format!("Invalid JSON in s3://{bucket}/{key}: {e}")))?;
+                    v.as_array().cloned()
+                        .ok_or_else(|| fail("States.ItemReaderFailed", format!("JSON in s3://{bucket}/{key} must be an array")))?
+                }
+                "CSV" => {
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|e| fail("States.ItemReaderFailed", format!("Invalid UTF-8 in s3://{bucket}/{key}: {e}")))?;
+                    match cfg["CSVHeaderLocation"].as_str().unwrap_or("FIRST_ROW") {
+                        "FIRST_ROW" => parse_csv(text, None)?,
+                        "GIVEN" => {
+                            let hdrs: Vec<String> = cfg["CSVHeaders"].as_array()
+                                .ok_or_else(|| fail("States.ItemReaderFailed", "CSVHeaders array is required for CSVHeaderLocation GIVEN"))?
+                                .iter()
+                                .map(|v| v.as_str().map(String::from).ok_or_else(|| fail("States.ItemReaderFailed", "CSVHeaders entries must be strings")))
+                                .collect::<Result<_, _>>()?;
+                            parse_csv(text, Some(&hdrs))?
+                        }
+                        other => return Err(fail("States.ItemReaderFailed", format!("Unsupported CSVHeaderLocation '{other}'"))),
+                    }
+                }
+                other => return Err(fail("States.ItemReaderFailed", format!("Unsupported InputType '{other}'"))),
+            }
+        }
+        "arn:aws:states:::s3:listObjectsV2" => {
+            let bucket = p["Bucket"].as_str().ok_or_else(|| fail("States.ItemReaderFailed", "ItemReader Parameters.Bucket is required"))?;
+            let prefix = p["Prefix"].as_str().unwrap_or("");
+            let list = app.s3.lock().unwrap().list(bucket, prefix)
+                .ok_or_else(|| fail("States.ItemReaderFailed", format!("S3 bucket not found: s3://{bucket}/{prefix}")))?;
+            list.into_iter().map(|(k, sz, etag, lm)| json!({
+                "Key": k, "Size": sz, "Etag": etag, "LastModified": lm, "StorageClass": "STANDARD"
+            })).collect()
+        }
+        _ => return Err(fail("States.Runtime", format!("ItemReader resource '{res}' is not supported"))),
+    };
+    if let Some(max) = cfg["MaxItems"].as_u64().filter(|n| *n > 0) {
+        items.truncate(max as usize);
+    }
+    Ok(items)
+}
+
+fn wait_secs(st: &Value, eff: &Value, ctx: &Value) -> Result<f64, Fail> {
+    if let Some(v) = st.get("Seconds") {
+        let s = v.as_f64().ok_or_else(|| fail("States.Runtime", "Wait Seconds must be a number"))?;
+        if !s.is_finite() || s < 0.0 {
+            return Err(fail("States.Runtime", "Wait Seconds must be non-negative"));
+        }
+        return Ok(s);
+    }
+    if let Some(p) = st.get("SecondsPath") {
+        let path = p.as_str().ok_or_else(|| fail("States.Runtime", "Wait SecondsPath must be a string"))?;
+        let val = jget_ctx_res(eff, ctx, path)?.ok_or_else(|| fail("States.Runtime", format!("Wait SecondsPath '{path}' not found")))?;
+        let s = val.as_f64().ok_or_else(|| fail("States.Runtime", format!("Wait SecondsPath '{path}' did not select a number")))?;
+        if !s.is_finite() || s < 0.0 {
+            return Err(fail("States.Runtime", format!("Wait SecondsPath '{path}' must be non-negative")));
+        }
+        return Ok(s);
+    }
+    if let Some(v) = st.get("Timestamp") {
+        let ts = v.as_str().ok_or_else(|| fail("States.Runtime", "Wait Timestamp must be a string"))?;
+        let dt = chrono::DateTime::parse_from_rfc3339(ts)
+            .map_err(|e| fail("States.Runtime", format!("Invalid Wait Timestamp '{ts}': {e}")))?;
+        return Ok(((dt.timestamp_millis() - crate::now_ms()) as f64 / 1000.0).max(0.0));
+    }
+    if let Some(p) = st.get("TimestampPath") {
+        let path = p.as_str().ok_or_else(|| fail("States.Runtime", "Wait TimestampPath must be a string"))?;
+        let val = jget_ctx_res(eff, ctx, path)?.ok_or_else(|| fail("States.Runtime", format!("Wait TimestampPath '{path}' not found")))?;
+        let ts = val.as_str().ok_or_else(|| fail("States.Runtime", format!("Wait TimestampPath '{path}' did not select a string")))?;
+        let dt = chrono::DateTime::parse_from_rfc3339(ts)
+            .map_err(|e| fail("States.Runtime", format!("Invalid Wait TimestampPath value '{ts}': {e}")))?;
+        return Ok(((dt.timestamp_millis() - crate::now_ms()) as f64 / 1000.0).max(0.0));
+    }
+    Err(fail("States.Runtime", "Wait state requires Seconds, SecondsPath, Timestamp, or TimestampPath"))
 }
 
 enum TaskOutcome {
@@ -221,6 +468,7 @@ fn jget_res(v: &Value, path: &str) -> Result<Option<Value>, Fail> {
     Ok(eval_segs(v, &segs))
 }
 
+#[cfg(test)]
 pub fn jget(v: &Value, path: &str) -> Option<Value> {
     jget_res(v, path).ok().flatten()
 }
@@ -639,6 +887,217 @@ fn stopped(app: &App, exec: &str) -> bool {
 
 type Run<'a> = Pin<Box<dyn Future<Output = Result<Value, Fail>> + Send + 'a>>;
 
+fn finish_map_run(app: &App, exec: &str, map_run_arn: &str, status: &'static str, total: u64, succeeded: u64, failed: u64, written: u64, err_info: Option<&Fail>) {
+    let mut aborted = false;
+    if let Some((_, mr)) = app.sfn.lock().unwrap().map_runs.iter_mut().find(|(a, _)| a == map_run_arn) {
+        if mr.status == "ABORTED" {
+            aborted = true;
+        } else {
+            mr.status = status;
+            mr.stop = Some(epoch());
+            mr.pending = 0;
+            mr.running = 0;
+            mr.total = total;
+            mr.succeeded = succeeded;
+            mr.failed = failed;
+            mr.results_written = written;
+        }
+    }
+    if !aborted {
+        match err_info {
+            None => record(app, exec, "MapRunSucceeded", json!({})),
+            Some((e, c)) => record(app, exec, "MapRunFailed", json!({"error": e, "cause": c})),
+        }
+    }
+}
+
+async fn run_distributed_map(app: &Arc<App>, exec: &str, state_name: &str, st: &Value, eff: &Value, sctx: &Value) -> Result<Value, Fail> {
+    let sm_name = sctx["StateMachine"]["Name"].as_str().unwrap_or("unknown");
+    let sm_arn = sctx["StateMachine"]["Id"].as_str().unwrap_or("");
+    let map_run_id = uuid::Uuid::new_v4().simple().to_string();
+    let map_run_arn = format!("arn:aws:states:{}:{ACCOUNT}:mapRun:{sm_name}/{state_name}:{map_run_id}", *REGION);
+    let max_conc = st["MaxConcurrency"].as_u64().unwrap_or(0);
+    let tol_count = st["ToleratedFailureCount"].as_u64();
+    let tol_pct = st["ToleratedFailurePercentage"].as_f64();
+    app.sfn.lock().unwrap().map_runs.push((map_run_arn.clone(), MapRun {
+        execution_arn: exec.into(),
+        state_machine_arn: sm_arn.into(),
+        status: "RUNNING",
+        start: epoch(),
+        stop: None,
+        max_concurrency: max_conc,
+        tolerated_failure_percentage: tol_pct.unwrap_or(0.0),
+        tolerated_failure_count: tol_count.unwrap_or(0),
+        pending: 0,
+        running: 0,
+        succeeded: 0,
+        failed: 0,
+        total: 0,
+        results_written: 0,
+    }));
+    record(app, exec, "MapRunStarted", json!({"mapRunArn": map_run_arn}));
+
+    let items = match st.get("ItemReader") {
+        Some(reader) => match read_items(app, reader, eff, sctx) {
+            Ok(it) => it,
+            Err(e) => {
+                finish_map_run(app, exec, &map_run_arn, "FAILED", 0, 0, 0, 0, Some(&e));
+                return Err(e);
+            }
+        },
+        None => {
+            let sel = match st["ItemsPath"].as_str() {
+                Some(p) => jget_ctx_res(eff, sctx, p),
+                None => Ok(Some(eff.clone())),
+            };
+            match sel {
+                Ok(Some(Value::Array(a))) => a,
+                Ok(_) => {
+                    let e = fail("States.Runtime", "Map ItemsPath did not select an array");
+                    finish_map_run(app, exec, &map_run_arn, "FAILED", 0, 0, 0, 0, Some(&e));
+                    return Err(e);
+                }
+                Err(e) => {
+                    finish_map_run(app, exec, &map_run_arn, "FAILED", 0, 0, 0, 0, Some(&e));
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    let proc_def = st.get("ItemProcessor").or(st.get("Iterator")).cloned().unwrap_or_default();
+    let sel = st.get("ItemSelector").or(st.get("Parameters"));
+    let inputs: Vec<(Value, Value)> = match items.iter().enumerate().map(|(i, item)| {
+        let mut mctx = sctx.clone();
+        mctx["Map"] = json!({"Item": {"Index": i, "Value": item}});
+        let v = sel.map_or(Ok(item.clone()), |s| template(s, eff, &mctx))?;
+        Ok((v, mctx))
+    }).collect::<Result<Vec<_>, Fail>>() {
+        Ok(x) => x,
+        Err(e) => {
+            finish_map_run(app, exec, &map_run_arn, "FAILED", items.len() as u64, 0, 0, 0, Some(&e));
+            return Err(e);
+        }
+    };
+
+    let total = inputs.len();
+    let limit = if max_conc > 0 { max_conc as usize } else { total.max(1) };
+    let raw_inputs: Vec<Value> = inputs.iter().map(|(v, _)| v.clone()).collect();
+    let runs = inputs.into_iter().map(|(v, mctx)| run_states(app, exec, &proc_def, v, mctx));
+    use futures_util::StreamExt;
+    let outcomes: Vec<Result<Value, Fail>> = futures_util::stream::iter(runs).buffered(limit).collect().await;
+
+    let mut succ_rows = Vec::new();
+    let mut fail_rows = Vec::new();
+    let mut inline_out = Vec::with_capacity(total);
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for (i, (inp, res)) in raw_inputs.into_iter().zip(outcomes.into_iter()).enumerate() {
+        let child_arn = format!("{map_run_arn}:{i}");
+        match res {
+            Ok(out) => {
+                succeeded += 1;
+                succ_rows.push(json!({
+                    "ExecutionArn": child_arn,
+                    "Input": inp.to_string(),
+                    "Output": out.to_string(),
+                    "Status": "SUCCEEDED",
+                }));
+                inline_out.push(out);
+            }
+            Err((e, c)) => {
+                failed += 1;
+                fail_rows.push(json!({
+                    "ExecutionArn": child_arn,
+                    "Input": inp.to_string(),
+                    "Error": e,
+                    "Cause": c,
+                    "Status": "FAILED",
+                }));
+                inline_out.push(json!({"Error": e, "Cause": c}));
+            }
+        }
+    }
+
+    let mut written = 0u64;
+    let output = if let Some(rw) = st.get("ResultWriter") {
+        let rw_res = rw["Resource"].as_str().unwrap_or("");
+        if rw_res != "arn:aws:states:::s3:putObject" {
+            let e = fail("States.ResultWriterFailed", format!("Unsupported ResultWriter resource '{rw_res}'"));
+            finish_map_run(app, exec, &map_run_arn, "FAILED", total as u64, succeeded as u64, failed as u64, 0, Some(&e));
+            return Err(e);
+        }
+        let rp = match rw.get("Parameters") {
+            Some(pp) => match template(pp, eff, sctx) {
+                Ok(v) => v,
+                Err(e) => {
+                    finish_map_run(app, exec, &map_run_arn, "FAILED", total as u64, succeeded as u64, failed as u64, 0, Some(&e));
+                    return Err(e);
+                }
+            },
+            None => json!({}),
+        };
+        let bucket = match rp["Bucket"].as_str() {
+            Some(b) => b.to_string(),
+            None => {
+                let e = fail("States.ResultWriterFailed", "ResultWriter Parameters.Bucket is required");
+                finish_map_run(app, exec, &map_run_arn, "FAILED", total as u64, succeeded as u64, failed as u64, 0, Some(&e));
+                return Err(e);
+            }
+        };
+        let prefix = rp["Prefix"].as_str().unwrap_or("");
+        let base = if prefix.is_empty() {
+            format!("{map_run_id}/")
+        } else {
+            format!("{}/{map_run_id}/", prefix.trim_end_matches('/'))
+        };
+        let succ_key = format!("{base}SUCCEEDED_0.json");
+        let fail_key = format!("{base}FAILED_0.json");
+        let manifest_key = format!("{base}manifest.json");
+        let succ_bytes = axum::body::Bytes::from(Value::Array(succ_rows).to_string());
+        let fail_bytes = axum::body::Bytes::from(Value::Array(fail_rows).to_string());
+        let manifest_bytes = axum::body::Bytes::from(json!({
+            "DestinationBucket": bucket,
+            "MapRunArn": map_run_arn,
+            "ResultFiles": {
+                "SUCCEEDED": [{"Key": succ_key, "Size": succ_bytes.len()}],
+                "FAILED": [{"Key": fail_key, "Size": fail_bytes.len()}],
+                "PENDING": [],
+            }
+        }).to_string());
+        let ok = {
+            let mut s3 = app.s3.lock().unwrap();
+            s3.put_internal(&bucket, &succ_key, succ_bytes, "application/json")
+                && s3.put_internal(&bucket, &fail_key, fail_bytes, "application/json")
+                && s3.put_internal(&bucket, &manifest_key, manifest_bytes, "application/json")
+        };
+        if !ok {
+            let e = fail("States.ResultWriterFailed", format!("S3 bucket '{bucket}' does not exist"));
+            finish_map_run(app, exec, &map_run_arn, "FAILED", total as u64, succeeded as u64, failed as u64, 0, Some(&e));
+            return Err(e);
+        }
+        written = total as u64;
+        json!({
+            "MapRunArn": map_run_arn,
+            "ResultWriterDetails": {"Bucket": bucket, "Key": manifest_key},
+        })
+    } else {
+        Value::Array(inline_out)
+    };
+
+    if exceeds_failure_threshold(failed, total, tol_count, tol_pct) {
+        let e = fail(
+            "States.ExceedToleratedFailureThreshold",
+            format!("Map Run {map_run_arn} failed: {failed} of {total} items failed"),
+        );
+        finish_map_run(app, exec, &map_run_arn, "FAILED", total as u64, succeeded as u64, failed as u64, written, Some(&e));
+        return Err(e);
+    }
+
+    finish_map_run(app, exec, &map_run_arn, "SUCCEEDED", total as u64, succeeded as u64, failed as u64, written, None);
+    Ok(output)
+}
+
 fn run_states<'a>(app: &'a Arc<App>, exec: &'a str, def: &'a Value, input: Value, ctx: Value) -> Run<'a> {
     Box::pin(async move {
         let mut cur = def["StartAt"].as_str().ok_or_else(|| fail("States.Runtime", "StartAt is missing"))?.to_string();
@@ -672,16 +1131,15 @@ fn run_states<'a>(app: &'a Arc<App>, exec: &'a str, def: &'a Value, input: Value
                 "Pass" => match st.get("Result") { Some(r) => Ok(r.clone()), None => params(&eff) },
                 "Succeed" => return path_or(&eff, &sctx, st.get("OutputPath").unwrap_or(&json!("$"))),
                 "Fail" => return Err(fail(st["Error"].as_str().unwrap_or("States.Fail"), st["Cause"].as_str().unwrap_or(""))),
-                "Wait" => {
-                    let ts = st["Timestamp"].as_str().map(String::from)
-                        .or_else(|| st["TimestampPath"].as_str().and_then(|p| jget(&eff, p)).and_then(|v| v.as_str().map(String::from)));
-                    let secs = st["Seconds"].as_f64()
-                        .or_else(|| st["SecondsPath"].as_str().and_then(|p| jget(&eff, p)).and_then(|v| v.as_f64()))
-                        .or_else(|| ts.and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok()).map(|t| (t.timestamp_millis() - crate::now_ms()) as f64 / 1000.0))
-                        .unwrap_or(0.0);
-                    tokio::time::sleep(Duration::from_secs_f64(secs.max(0.0))).await;
-                    Ok(eff.clone())
-                }
+                "Wait" => match wait_secs(st, &eff, &sctx) {
+                    Ok(secs) => {
+                        if secs > 0.0 {
+                            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                        }
+                        Ok(eff.clone())
+                    }
+                    Err(e) => Err(e),
+                },
                 "Task" => {
                     let res = st["Resource"].as_str().unwrap_or("");
                     let wtt = res.strip_suffix(".waitForTaskToken");
@@ -728,36 +1186,40 @@ fn run_states<'a>(app: &'a Arc<App>, exec: &'a str, def: &'a Value, input: Value
                     Err(e) => Err(e),
                 },
                 "Map" => {
-                    let items_res = match st["ItemsPath"].as_str() {
-                        Some(p) => jget_ctx_res(&eff, &sctx, p),
-                        None => Ok(Some(eff.clone())),
-                    };
-                    let proc_def = st.get("ItemProcessor").or(st.get("Iterator")).cloned().unwrap_or_default();
-                    match items_res {
-                        Err(e) => Err(e),
-                        Ok(items) => match items.as_ref().and_then(Value::as_array) {
-                            None => Err(fail("States.Runtime", "Map ItemsPath did not select an array")),
-                            Some(items) => {
-                                let sel = st.get("ItemSelector").or(st.get("Parameters"));
-                                let inputs: Result<Vec<(Value, Value)>, Fail> = items.iter().enumerate().map(|(i, item)| {
-                                    let mut mctx = sctx.clone();
-                                    mctx["Map"] = json!({"Item": {"Index": i, "Value": item}});
-                                    let v = sel.map_or(Ok(item.clone()), |s| template(s, &eff, &mctx))?;
-                                    Ok((v, mctx))
-                                }).collect();
-                                match inputs {
-                                    Err(e) => Err(e),
-                                    // Items run concurrently up to MaxConcurrency (0 or absent = no limit); results keep item order.
-                                    Ok(inputs) => {
-                                        let limit = st["MaxConcurrency"].as_u64().filter(|n| *n > 0).map_or(inputs.len().max(1), |n| n as usize);
-                                        let runs = inputs.into_iter().map(|(v, mctx)| run_states(app, exec, &proc_def, v, mctx));
-                                        use futures_util::{StreamExt, TryStreamExt};
-                                        // A failing item stops the Map: remaining items are not started and running ones are dropped.
-                                        futures_util::stream::iter(runs).buffered(limit).try_collect::<Vec<_>>().await.map(Value::Array)
+                    if is_distributed_map(st) {
+                        run_distributed_map(app, exec, &cur, st, &eff, &sctx).await
+                    } else {
+                        let items_res = match st["ItemsPath"].as_str() {
+                            Some(p) => jget_ctx_res(&eff, &sctx, p),
+                            None => Ok(Some(eff.clone())),
+                        };
+                        let proc_def = st.get("ItemProcessor").or(st.get("Iterator")).cloned().unwrap_or_default();
+                        match items_res {
+                            Err(e) => Err(e),
+                            Ok(items) => match items.as_ref().and_then(Value::as_array) {
+                                None => Err(fail("States.Runtime", "Map ItemsPath did not select an array")),
+                                Some(items) => {
+                                    let sel = st.get("ItemSelector").or(st.get("Parameters"));
+                                    let inputs: Result<Vec<(Value, Value)>, Fail> = items.iter().enumerate().map(|(i, item)| {
+                                        let mut mctx = sctx.clone();
+                                        mctx["Map"] = json!({"Item": {"Index": i, "Value": item}});
+                                        let v = sel.map_or(Ok(item.clone()), |s| template(s, &eff, &mctx))?;
+                                        Ok((v, mctx))
+                                    }).collect();
+                                    match inputs {
+                                        Err(e) => Err(e),
+                                        // Items run concurrently up to MaxConcurrency (0 or absent = no limit); results keep item order.
+                                        Ok(inputs) => {
+                                            let limit = st["MaxConcurrency"].as_u64().filter(|n| *n > 0).map_or(inputs.len().max(1), |n| n as usize);
+                                            let runs = inputs.into_iter().map(|(v, mctx)| run_states(app, exec, &proc_def, v, mctx));
+                                            use futures_util::{StreamExt, TryStreamExt};
+                                            // A failing item stops the Map: remaining items are not started and running ones are dropped.
+                                            futures_util::stream::iter(runs).buffered(limit).try_collect::<Vec<_>>().await.map(Value::Array)
+                                        }
                                     }
                                 }
-                            }
-                        },
+                            },
+                        }
                     }
                 }
                 other => Err(fail("States.Runtime", format!("Unsupported state type {other}"))),
@@ -859,6 +1321,35 @@ impl Sfn {
         v
     }
 
+    fn map_run_json(arn: &str, mr: &MapRun) -> Value {
+        let counts = json!({
+            "pending": mr.pending,
+            "running": mr.running,
+            "succeeded": mr.succeeded,
+            "failed": mr.failed,
+            "timedOut": 0,
+            "aborted": 0,
+            "total": mr.total,
+            "resultsWritten": mr.results_written,
+        });
+        let mut v = json!({
+            "mapRunArn": arn,
+            "executionArn": mr.execution_arn,
+            "stateMachineArn": mr.state_machine_arn,
+            "status": mr.status,
+            "startDate": mr.start,
+            "maxConcurrency": mr.max_concurrency,
+            "toleratedFailurePercentage": mr.tolerated_failure_percentage,
+            "toleratedFailureCount": mr.tolerated_failure_count,
+            "itemCounts": counts,
+            "executionCounts": counts,
+        });
+        if let Some(t) = mr.stop {
+            v["stopDate"] = t.into();
+        }
+        v
+    }
+
     // Queue a task for a GetActivityTask worker; false when the activity does not exist.
     pub fn enqueue_activity(&mut self, arn: &str, token: &str, input: Value) -> bool {
         match self.activities.get_mut(arn) {
@@ -898,6 +1389,7 @@ impl Sfn {
                 if parsed["StartAt"].as_str().is_none_or(|s| parsed["States"].get(s).is_none()) {
                     return Err(err("InvalidDefinition", "Invalid State Machine Definition: StartAt must name a state in States"));
                 }
+                validate_map_def(&parsed)?;
                 let ty = r["type"].as_str().unwrap_or("STANDARD");
                 if ty == "EXPRESS" {
                     if let Some(res) = express_forbidden(def) {
@@ -924,7 +1416,8 @@ impl Sfn {
                 let a = need(r, "stateMachineArn")?;
                 let m = self.machines.get_mut(a).ok_or_else(|| not_found("StateMachine", a))?;
                 if let Some(d) = r["definition"].as_str() {
-                    serde_json::from_str::<Value>(d).map_err(|e| err("InvalidDefinition", e.to_string()))?;
+                    let parsed: Value = serde_json::from_str(d).map_err(|e| err("InvalidDefinition", e.to_string()))?;
+                    validate_map_def(&parsed)?;
                     if m.ty == "EXPRESS" {
                         if let Some(bad) = express_forbidden(d) {
                             return Err(err("InvalidDefinition", format!("EXPRESS state machines do not support {bad}")));
@@ -984,6 +1477,32 @@ impl Sfn {
                 let a = need(r, "executionArn")?;
                 Self::exec_json(a, self.execs.get(a).ok_or_else(|| not_found("Execution", a))?)
             }
+            "ListMapRuns" => {
+                let a = need(r, "executionArn")?;
+                if !self.execs.contains_key(a) {
+                    return Err(not_found("Execution", a));
+                }
+                let list: Vec<Value> = self.map_runs.iter().filter(|(_, mr)| mr.execution_arn == a)
+                    .map(|(arn, mr)| {
+                        let mut v = json!({
+                            "executionArn": mr.execution_arn,
+                            "mapRunArn": arn,
+                            "stateMachineArn": mr.state_machine_arn,
+                            "startDate": mr.start,
+                        });
+                        if let Some(t) = mr.stop {
+                            v["stopDate"] = t.into();
+                        }
+                        v
+                    }).collect();
+                json!({"mapRuns": list})
+            }
+            "DescribeMapRun" => {
+                let a = need(r, "mapRunArn")?;
+                let (arn, mr) = self.map_runs.iter().find(|(k, _)| k == a)
+                    .ok_or_else(|| err("ResourceNotFound", format!("MapRun Does Not Exist: '{a}'")))?;
+                Self::map_run_json(arn, mr)
+            }
             "ListExecutions" => {
                 let m = need(r, "stateMachineArn")?;
                 let f = r["statusFilter"].as_str();
@@ -1005,6 +1524,12 @@ impl Sfn {
                     (r_now, x.stop)
                 };
                 if was_running {
+                    for (_, mr) in &mut self.map_runs {
+                        if mr.execution_arn == a && mr.status == "RUNNING" {
+                            mr.status = "ABORTED";
+                            mr.stop = stop;
+                        }
+                    }
                     let tokens: Vec<String> = self.waiting.iter().filter(|(_, w)| w.exec == a).map(|(k, _)| k.clone()).collect();
                     for tok in tokens {
                         if let Some(w) = self.waiting.remove(&tok) {
@@ -1234,5 +1759,66 @@ mod tests {
         s.waiting.insert("tok4".into(), Wait { exec: "e".into(), deadline: i64::MAX, hb_interval: None, heartbeat: None, tx });
         let e = s.handle("SendTaskSuccess", &json!({"taskToken": "tok4", "output": "not-json{"})).unwrap_err();
         assert_eq!(e.code, "InvalidExecutionInput");
+    }
+
+    #[test]
+    fn csv_parser_rfc4180_and_headers() {
+        // Quoted fields with comma, escaped quotes (""), CRLF, and trailing blank line.
+        let src = "a,b,c\r\n\"hello, world\",\"say \"\"hi\"\"\",42\r\n1,2,3\r\n\r\n";
+        let rows = parse_csv(src, None).unwrap();
+        assert_eq!(rows, vec![
+            json!({"a": "hello, world", "b": "say \"hi\"", "c": "42"}),
+            json!({"a": "1", "b": "2", "c": "3"}),
+        ]);
+        // GIVEN headers treat the first row as data.
+        let given = vec!["k".to_string(), "v".to_string()];
+        let rows2 = parse_csv("x,10\ny,20\n", Some(&given)).unwrap();
+        assert_eq!(rows2, vec![json!({"k": "x", "v": "10"}), json!({"k": "y", "v": "20"})]);
+        // Field count mismatch fails with States.ItemReaderFailed.
+        let err = parse_csv("a,b\n1,2,3\n", None).unwrap_err();
+        assert_eq!(err.0, "States.ItemReaderFailed");
+    }
+
+    #[test]
+    fn distributed_map_failure_threshold_boundaries() {
+        // Neither specified: 0 failures ok, >=1 fails.
+        assert!(!exceeds_failure_threshold(0, 10, None, None));
+        assert!(exceeds_failure_threshold(1, 10, None, None));
+        // Count only: exact boundary passes, +1 fails.
+        assert!(!exceeds_failure_threshold(3, 10, Some(3), None));
+        assert!(exceeds_failure_threshold(4, 10, Some(3), None));
+        assert!(!exceeds_failure_threshold(0, 10, Some(0), None));
+        assert!(exceeds_failure_threshold(1, 10, Some(0), None));
+        // Percentage only: exact boundary passes, +1 fails.
+        assert!(!exceeds_failure_threshold(10, 100, None, Some(10.0)));
+        assert!(exceeds_failure_threshold(11, 100, None, Some(10.0)));
+        assert!(!exceeds_failure_threshold(0, 100, None, Some(0.0)));
+        assert!(exceeds_failure_threshold(1, 100, None, Some(0.0)));
+        // Both specified: exceeding either triggers failure.
+        assert!(!exceeds_failure_threshold(2, 100, Some(5), Some(2.0)));
+        assert!(exceeds_failure_threshold(3, 100, Some(5), Some(2.0)));
+        assert!(exceeds_failure_threshold(6, 100, Some(5), Some(50.0)));
+    }
+
+    #[test]
+    fn stop_execution_aborts_running_map_run() {
+        let mut s = Sfn::default();
+        let def = r#"{"StartAt":"A","States":{"A":{"Type":"Succeed"}}}"#;
+        let sm = s.handle("CreateStateMachine", &json!({"name": "m", "definition": def, "roleArn": "r"})).unwrap().0["stateMachineArn"].as_str().unwrap().to_string();
+        let ex = s.handle("StartExecution", &json!({"stateMachineArn": sm})).unwrap().0["executionArn"].as_str().unwrap().to_string();
+        let mk = |status: &'static str, stop: Option<f64>| MapRun {
+            execution_arn: ex.clone(), state_machine_arn: sm.clone(), status, start: 1.0, stop,
+            max_concurrency: 0, tolerated_failure_percentage: 0.0, tolerated_failure_count: 0,
+            pending: 0, running: 0, succeeded: 0, failed: 0, total: 0, results_written: 0,
+        };
+        s.map_runs.push(("mr:running".into(), mk("RUNNING", None)));
+        s.map_runs.push(("mr:done".into(), mk("SUCCEEDED", Some(2.0))));
+        s.handle("StopExecution", &json!({"executionArn": ex})).unwrap();
+        let r1 = s.handle("DescribeMapRun", &json!({"mapRunArn": "mr:running"})).unwrap().0;
+        assert_eq!(r1["status"], "ABORTED");
+        assert!(r1["stopDate"].as_f64().is_some());
+        let r2 = s.handle("DescribeMapRun", &json!({"mapRunArn": "mr:done"})).unwrap().0;
+        assert_eq!(r2["status"], "SUCCEEDED");
+        assert_eq!(r2["stopDate"], 2.0);
     }
 }

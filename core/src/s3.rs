@@ -606,6 +606,19 @@ impl Store {
     pub fn object(&self, b: &str, k: &str) -> Option<Bytes> {
         self.buckets.get(b)?.objs.get(k).map(|o| o.data.clone())
     }
+    pub fn list(&self, b: &str, prefix: &str) -> Option<Vec<(String, usize, String, String)>> {
+        let bk = self.buckets.get(b)?;
+        Some(bk.objs.iter().filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, o)| (k.clone(), o.data.len(), o.etag.clone(), iso(&o.modified)))
+            .collect())
+    }
+    // ponytail: internal writes (e.g. Step Functions ResultWriter) do not emit S3 bucket notifications.
+    pub fn put_internal(&mut self, b: &str, k: &str, data: Bytes, ctype: &str) -> bool {
+        let Some(bk) = self.buckets.get_mut(b) else { return false };
+        let o = Obj { etag: etag_of(&data), data, ctype: ctype.into(), modified: Utc::now(), meta: vec![], sums: vec![] };
+        bk.objs.insert(k.into(), o);
+        true
+    }
     pub fn take_notes(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.pending)
     }
