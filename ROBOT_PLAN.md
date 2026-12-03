@@ -163,6 +163,8 @@ rocalcloud를 **로봇 작업의 로컬 백엔드**로 쓰는 실험이다. 실�
 |---|---|---|---|---|
 | 2026-12-02 | 계획 작성 | 사전 점검: dialout·feetech·udev·ffmpeg·카메라 없음 | GPU 32°C 유휴 | |
 | 2026-12-02 | 도착 전 준비(2-1~2-5) | dialout·video, feetech(rustypot), ffmpeg, so101 프로젝트·안전 플러그인·리허설 | 모의 조작 루프 작업 평균 0.8 ms, RAM 최대 1.1 GiB, VRAM 0 | 남음: udev(시리얼), 카메라 |
+| 2026-12-03 | 리허설 1 (모의, 카메라 2대 640×480) | 녹화 10×15초·재생·Ctrl-C 전부 정상 | 녹화 29.92 Hz, 예산 초과 0/4480, 작업 평균 4.4 ms, RAM 1.4 GiB, 약 47 MB/분 | Ctrl-C는 5초 안에 멈추고 토크 끔(finally)이지만 **진행 중 에피소드는 저장 안 됨** → 녹화 끝낼 때는 `q`(또는 ESC, SSH에선 글자 키가 안전) |
+| 2026-12-03 | 리허설 2 (Ollama·대기열·학습·실행) | Ollama 적재(VRAM 6.5 GiB) 중 대기열 작업은 75초 넘게 대기, `systemctl stop ollama` 후 15초 안에 시작 | ACT 300스텝 b8: pyav 0.282 s/step = torchcodec 0.282 → **pyav 유지**. 학습 VRAM 4.4 GiB·RAM 2.8 GiB. 실행(rollout) 29.41 Hz, 작업 평균 15.0 ms(최악 29.8), VRAM 302 MiB | 1절 규칙이 실제로 작동함을 확인. 디코더는 데이터 로딩(data_s 0.001)이 병목이 아니라 차이 없음. 리허설 데이터 1.4 GiB(`~/work/data/so101_rehearsal`, 참고용 보관) |
 
 ---
 
