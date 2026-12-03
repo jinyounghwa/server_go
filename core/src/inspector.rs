@@ -1401,7 +1401,7 @@ async fn run_inner(app: &Arc<App>, req: &Value) -> Result<Value, ApiErr> {
     let (llm_scenarios, llm_note) = if use_llm { generate_llm_scenarios(app).await } else { (vec![], None) };
     let total = (plan.len() + regressions.len() + llm_scenarios.len()).min(max_n);
 
-    emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "inspector", "op": "RunStarted",
+    emit(app, json!({"ts": crate::now_rfc3339(), "service": "inspector", "op": "RunStarted",
         "run_id": run_id, "total": total, "status": 200}));
 
     let mut results = vec![];
@@ -1479,7 +1479,7 @@ async fn run_inner(app: &Arc<App>, req: &Value) -> Result<Value, ApiErr> {
     let duration_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
     let report = json!({
         "id": run_id,
-        "started_at": chrono::Utc::now().to_rfc3339(),
+        "started_at": crate::now_rfc3339(),
         "duration_ms": duration_ms,
         "enforce_iam": *ENFORCE,
         "timed_out": timed_out,
@@ -1496,7 +1496,7 @@ async fn run_inner(app: &Arc<App>, req: &Value) -> Result<Value, ApiErr> {
         }
         ins.history.push(report.clone());
     }
-    emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "inspector", "op": "RunFinished",
+    emit(app, json!({"ts": crate::now_rfc3339(), "service": "inspector", "op": "RunFinished",
         "run_id": run_id, "passed": passed, "failed": failed, "total": results.len(), "duration_ms": duration_ms,
         "status": if failed == 0 { 200 } else { 500 }}));
     Ok(report)
@@ -1504,7 +1504,7 @@ async fn run_inner(app: &Arc<App>, req: &Value) -> Result<Value, ApiErr> {
 
 fn emit_scenario(app: &App, run_id: &str, r: &Value, index: usize, total: usize) {
     emit(app, json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
+        "ts": crate::now_rfc3339(),
         "service": "inspector",
         "op": "ScenarioDone",
         "run_id": run_id,

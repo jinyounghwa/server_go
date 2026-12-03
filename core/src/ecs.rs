@@ -395,7 +395,7 @@ pub async fn run_task(app: Arc<App>, id: String) {
 
 fn event(app: &App, id: &str, status: &str) {
     let group = app.ecs.lock().unwrap().tasks.get(id).map(|t| t.group.clone()).unwrap_or_default();
-    crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "ecs", "op": "TaskStateChange", "target": format!("{group} {}", &id[..12]),
+    crate::emit(app, json!({"ts": crate::now_rfc3339(), "service": "ecs", "op": "TaskStateChange", "target": format!("{group} {}", &id[..12]),
         "result": status, "status": if status == "STOPPED" { 299 } else { 200 }}));
 }
 

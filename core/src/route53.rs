@@ -204,7 +204,7 @@ impl Route53 {
                     format!("/{raw_path}")
                 };
                 let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-                let h = HealthCheck { kind, host, port, path, period, status: "Unknown".into(), created: chrono::Utc::now().to_rfc3339() };
+                let h = HealthCheck { kind, host, port, path, period, status: "Unknown".into(), created: crate::now_rfc3339() };
                 let out = wrap("CreateHealthCheckResponse", format!("{}{}", health_xml(&id, &h), change_info()));
                 self.checks.insert(id, h);
                 (201, out)

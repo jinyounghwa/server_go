@@ -1029,7 +1029,7 @@ pub fn handle(app: &App, op: &str, body: &[u8]) -> Result<Value, ApiErr> {
                 return Err(err("ResourceInUseException", format!("Table already exists: {name}")));
             }
             let (hash, range) = schema(&r["KeySchema"])?;
-            let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+            let now = crate::epoch();
             let arn = format!("arn:aws:dynamodb:{}:{ACCOUNT}:table/{name}", *REGION);
             let mut desc = json!({
                 "TableName": name, "TableArn": arn, "TableId": uuid::Uuid::new_v4().to_string(),

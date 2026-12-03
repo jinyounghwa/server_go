@@ -460,7 +460,7 @@ pub async fn invoke(app: &Arc<App>, id: &str, event: Value) -> Result<Invocation
         None => (spawn_warm(&exe, warm_boot, &f, name, &layer_path, path_var, &akid, &secret, &token).await?, true),
     };
     let started = proc.since; // spawn time - elapsed at the {"ready":1} line is the init duration
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let now = crate::epoch();
     let req = format!("{}\n", json!({"event": event, "rid": rid, "deadline": now + f.timeout as f64}));
     // A pooled process may have died meanwhile: write failure restarts it once.
     if proc.stdin.write_all(req.as_bytes()).await.is_err() || proc.stdin.flush().await.is_err() {
@@ -1373,7 +1373,7 @@ async fn invoke_ev(app: &Arc<App>, name: &str, event: Value, source: &str) -> (b
     let r = invoke(app, name, event).await;
     let ok = matches!(&r, Ok(i) if i.error.is_none());
     let msg = r.ok().and_then(|i| i.error.and_then(|_| i.payload["errorMessage"].as_str().map(String::from)));
-    crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": name, "trigger": source,
+    crate::emit(app, json!({"ts": crate::now_rfc3339(), "service": "lambda", "op": "Invoke", "target": name, "trigger": source,
         "status": if ok { 200 } else { 500 }, "error": msg.clone()}));
     (ok, msg)
 }
@@ -1433,7 +1433,7 @@ async fn invoke_async(app: Arc<App>, name: &str, event: Value, icfg: InvokeConfi
             Err(_) => (false, Value::Null, None),
         };
         let failed = !ok;
-        crate::emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": name, "trigger": "async",
+        crate::emit(&app, json!({"ts": crate::now_rfc3339(), "service": "lambda", "op": "Invoke", "target": name, "trigger": "async",
             "status": if failed { 500 } else { 200 }, "error": msg.clone(), "attempt": count}));
         let response = if failed { msg.unwrap_or(Value::Null) } else { payload };
         if !failed || count >= attempts || age.is_some_and(|a| t0.elapsed() > a) {
@@ -1512,7 +1512,7 @@ async fn poll_sqs(app: Arc<App>, id: String) {
         // One invocation; with ReportBatchItemFailures the response names the items to re-queue.
         let r = invoke(&app, &func, json!({ "Records": records })).await;
         let ok = matches!(&r, Ok(i) if i.error.is_none());
-        crate::emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": &func, "trigger": "sqs",
+        crate::emit(&app, json!({"ts": crate::now_rfc3339(), "service": "lambda", "op": "Invoke", "target": &func, "trigger": "sqs",
             "status": if ok { 200 } else { 500 }}));
         let mut failed: Vec<String> = vec![];
         if ok && report {
@@ -1648,7 +1648,7 @@ async fn try_kinesis_batch(app: &Arc<App>, func: &str, shard: usize, src: &str, 
     // everything before the first failure is discarded (AWS re-sends the rest).
     let r = invoke(app, func, json!({ "Records": records })).await;
     let ok = matches!(&r, Ok(i) if i.error.is_none());
-    crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": func, "trigger": "kinesis",
+    crate::emit(app, json!({"ts": crate::now_rfc3339(), "service": "lambda", "op": "Invoke", "target": func, "trigger": "kinesis",
         "status": if ok { 200 } else { 500 }}));
     if ok {
         *fail = 0;
@@ -1705,7 +1705,7 @@ async fn run_window(app: &Arc<App>, func: &str, shard: usize, src: &str, role: &
     let event = json!({"Records": records, "window": {"start": (secs * 1000.0) as u64, "end": ((secs + 1.0) * 1000.0) as u64},
         "state": w.2.clone(), "shardId": shard, "eventSourceArn": src, "isFinalInvokeForWindow": final_w});
     if let Ok(inv) = invoke(app, func, event).await {
-        crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "lambda", "op": "Invoke", "target": func, "trigger": "kinesis-window",
+        crate::emit(app, json!({"ts": crate::now_rfc3339(), "service": "lambda", "op": "Invoke", "target": func, "trigger": "kinesis-window",
             "status": if inv.error.is_none() { 200 } else { 500 }}));
         if inv.error.is_none() {
             *fail = 0;

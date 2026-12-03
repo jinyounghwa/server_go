@@ -191,7 +191,7 @@ impl Elb {
                     return Ok((json!({"LoadBalancers": [self.lb_json(a, l)]}), jobs));
                 }
                 let a = arn(&format!("loadbalancer/app/{n}/{}", id()));
-                let l = Lb { name: n, created: chrono::Utc::now().to_rfc3339(), scheme: q.get("Scheme").cloned().unwrap_or("internet-facing".into()) };
+                let l = Lb { name: n, created: crate::now_rfc3339(), scheme: q.get("Scheme").cloned().unwrap_or("internet-facing".into()) };
                 let out = json!({"LoadBalancers": [self.lb_json(&a, &l)]});
                 self.lbs.insert(a, l);
                 out
@@ -405,11 +405,11 @@ pub fn serve(app: Arc<App>, listener: String, sock: std::net::TcpListener) {
                         let (code, body) = fixed.split_once(' ').unwrap_or((&fixed, ""));
                         let reason = if code == "503" { "Service Unavailable" } else { "OK" };
                         let _ = client.write_all(format!("HTTP/1.1 {code} {reason}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-                        crate::emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "elbv2", "op": "Forward", "target": body, "status": code.parse::<u16>().unwrap_or(200)}));
+                        crate::emit(&app, json!({"ts": crate::now_rfc3339(), "service": "elbv2", "op": "Forward", "target": body, "status": code.parse::<u16>().unwrap_or(200)}));
                         return;
                     }
                 };
-                crate::emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "elbv2", "op": "Forward", "target": target, "status": 200}));
+                crate::emit(&app, json!({"ts": crate::now_rfc3339(), "service": "elbv2", "op": "Forward", "target": target, "status": 200}));
                 let Ok(mut up) = tokio::net::TcpStream::connect(&target).await else { return };
                 if head.is_empty() {
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;

@@ -516,7 +516,7 @@ impl ApiGw {
         Ok(match (method, parts.as_slice()) {
             ("POST", ["apis"]) => {
                 let id = short_id();
-                let mut a = Api { name: s("name").unwrap_or_default(), protocol: s("protocolType").unwrap_or("HTTP".into()), created: chrono::Utc::now().to_rfc3339(),
+                let mut a = Api { name: s("name").unwrap_or_default(), protocol: s("protocolType").unwrap_or("HTTP".into()), created: crate::now_rfc3339(),
                     routes: BTreeMap::new(), integrations: BTreeMap::new(), authorizers: BTreeMap::new(), stages: BTreeMap::new(), cors: None };
                 if a.protocol != "HTTP" {
                     return Err(err("BadRequestException", "Only HTTP APIs are supported locally"));
@@ -847,7 +847,7 @@ impl ApiGw {
             let mut resources = BTreeMap::new();
             resources.insert(root.clone(), Res1 { id: root.clone(), parent: String::new(), part: String::new(), methods: BTreeMap::new() });
             let r = RestApi { name, resources, deployments: BTreeMap::new(), stages: BTreeMap::new(), authorizers: BTreeMap::new() };
-            let out = json!({"id": id, "name": r.name, "createdDate": chrono::Utc::now().to_rfc3339(),
+            let out = json!({"id": id, "name": r.name, "createdDate": crate::now_rfc3339(),
                 "endpointConfiguration": {"types": ["REGIONAL"]}, "rootResourceId": root, "tags": {}});
             self.rests.insert(id, r);
             return Ok((201, out));
@@ -856,7 +856,7 @@ impl ApiGw {
         let rest: Vec<&str> = p[1..].to_vec();
         let ra = self.rests.get_mut(&api).ok_or_else(|| nf("API"))?;
         Ok(match (method, rest.as_slice()) {
-            ("GET", []) => (200, json!({"id": api, "name": ra.name, "createdDate": chrono::Utc::now().to_rfc3339(),
+            ("GET", []) => (200, json!({"id": api, "name": ra.name, "createdDate": crate::now_rfc3339(),
                 "endpointConfiguration": {"types": ["REGIONAL"]}, "rootResourceId": root_of(ra)})),
             ("DELETE", []) => {
                 self.rests.remove(&api);
@@ -1002,14 +1002,14 @@ impl ApiGw {
                 // The snapshot is the point: a stage serves this exact tree.
                 let id = short_id();
                 let snap = ra.resources.clone();
-                let out = json!({"id": id, "createdDate": chrono::Utc::now().to_rfc3339()});
+                let out = json!({"id": id, "createdDate": crate::now_rfc3339()});
                 ra.deployments.insert(id, snap);
                 (201, out)
             }
-            ("GET", ["deployments"]) => (200, json!({"item": ra.deployments.iter().map(|(id, _)| json!({"id": id, "createdDate": chrono::Utc::now().to_rfc3339()})).collect::<Vec<_>>()})),
+            ("GET", ["deployments"]) => (200, json!({"item": ra.deployments.iter().map(|(id, _)| json!({"id": id, "createdDate": crate::now_rfc3339()})).collect::<Vec<_>>()})),
             ("GET", ["deployments", did]) => {
                 ra.deployments.get(*did).ok_or_else(|| nf("deployment"))?;
-                (200, json!({"id": did, "createdDate": chrono::Utc::now().to_rfc3339()}))
+                (200, json!({"id": did, "createdDate": crate::now_rfc3339()}))
             }
             ("POST", ["stages"]) => {
                 let stage = strv("stageName").ok_or_else(|| bad("stageName is required"))?;

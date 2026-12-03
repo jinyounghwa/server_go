@@ -38,7 +38,7 @@ impl Ses {
             return Err(err("InvalidParameterValue", "Missing final '@domain'"));
         }
         let id = format!("{}-local", uuid::Uuid::new_v4());
-        self.outbox.push(Mail { id: id.clone(), from: from.into(), to, subject: subject.into(), body: body.into(), at: chrono::Utc::now().to_rfc3339() });
+        self.outbox.push(Mail { id: id.clone(), from: from.into(), to, subject: subject.into(), body: body.into(), at: crate::now_rfc3339() });
         Ok(id)
     }
 

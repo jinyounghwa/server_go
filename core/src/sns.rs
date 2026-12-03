@@ -188,7 +188,7 @@ impl Sns {
                         "Token": tok, "TopicArn": t,
                         "Message": "You have chosen to subscribe to the topic.\nTo confirm the subscription, visit the SubscribeURL included in this message.",
                         "SubscribeURL": format!("{}?Action=ConfirmSubscription&Version=2010-03-31&TopicArn={}&Token={}", crate::endpoint(), t, tok),
-                        "Timestamp": chrono::Utc::now().to_rfc3339()});
+                        "Timestamp": crate::now_rfc3339()});
                     conf.push(Delivery { protocol: "http".into(), endpoint: ep.clone(), body: body.to_string(),
                                           attrs: Value::Null, group: None, dedup: None });
                     Some(tok)

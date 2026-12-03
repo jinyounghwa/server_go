@@ -99,7 +99,7 @@ pub async fn run_job(app: Arc<App>, kind: String, id: String, job: Job) {
                 n.port = port;
             }
         }
-        crate::emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": if kind == "rds" { "rds" } else { "elasticache" },
+        crate::emit(&app, json!({"ts": crate::now_rfc3339(), "service": if kind == "rds" { "rds" } else { "elasticache" },
             "op": "StatusChanged", "target": id, "result": status, "status": if status == "failed" { 500 } else { 200 }}));
     };
     let node = app.managed.lock().unwrap().nodes.get(&(kind.clone(), id.clone())).cloned();
@@ -282,7 +282,7 @@ impl Managed {
                     status: "creating".into(), user: p("MasterUsername")?, password: pw,
                     db: q.get("DBName").cloned().unwrap_or(if engine == "postgres" { "postgres".into() } else { "mysql".into() }),
                     class: q.get("DBInstanceClass").cloned().unwrap_or("db.t3.micro".into()),
-                    storage: q.get("AllocatedStorage").and_then(|s| s.parse().ok()).unwrap_or(20), created: chrono::Utc::now().to_rfc3339(),
+                    storage: q.get("AllocatedStorage").and_then(|s| s.parse().ok()).unwrap_or(20), created: crate::now_rfc3339(),
                     engine, version, pgroup };
                 let out = json!({"DBInstance": rds_json(&id, &n)});
                 self.nodes.insert(key, n);
@@ -326,7 +326,7 @@ impl Managed {
                 if self.snaps.contains_key(&sid) {
                     return Err(err("DBSnapshotAlreadyExists", format!("Snapshot {sid} already exists.")));
                 }
-                self.snaps.insert(sid.clone(), Snap { instance: inst.clone(), status: "creating".into(), created: chrono::Utc::now().to_rfc3339(), node: n });
+                self.snaps.insert(sid.clone(), Snap { instance: inst.clone(), status: "creating".into(), created: crate::now_rfc3339(), node: n });
                 (json!({"DBSnapshot": snap_json(&sid, &self.snaps[&sid])}), Some(("rds".into(), inst, Job::Snapshot(sid))))
             }
             "DescribeDBSnapshots" => {
@@ -359,7 +359,7 @@ impl Managed {
                 n.image = format!("rocalcloud-snap-{sid}");
                 n.status = "creating".into();
                 n.port = None;
-                n.created = chrono::Utc::now().to_rfc3339();
+                n.created = crate::now_rfc3339();
                 n.class = q.get("DBInstanceClass").cloned().unwrap_or(n.class);
                 let out = json!({"DBInstance": rds_json(&id, &n)});
                 self.nodes.insert(key, n);
@@ -454,7 +454,7 @@ impl Managed {
                 let major = if engine == "memcached" { version.split('.').take(2).collect::<Vec<_>>().join(".") } else { version.split('.').next().unwrap_or(default_v).to_string() };
                 let n = Node { image: format!("{image}:{major}-alpine"), inner, port: None, status: "creating".into(), user: String::new(), password: String::new(),
                     db: String::new(), class: q.get("CacheNodeType").cloned().unwrap_or("cache.t3.micro".into()), storage: 0,
-                    created: chrono::Utc::now().to_rfc3339(), engine, version, pgroup: None };
+                    created: crate::now_rfc3339(), engine, version, pgroup: None };
                 let out = json!({"CacheCluster": cache_json(&id, &n, false)});
                 self.nodes.insert(key, n);
                 (out, Some(("cache".into(), id, Job::Create)))

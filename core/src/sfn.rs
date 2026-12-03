@@ -651,10 +651,10 @@ fn run_states<'a>(app: &'a Arc<App>, exec: &'a str, def: &'a Value, input: Value
             let st = def["States"].get(&cur).ok_or_else(|| fail("States.Runtime", format!("State {cur} does not exist")))?;
             let ty = st["Type"].as_str().unwrap_or("");
             let mut sctx = ctx.clone();
-            sctx["State"] = json!({"Name": cur, "EnteredTime": chrono::Utc::now().to_rfc3339()});
+            sctx["State"] = json!({"Name": cur, "EnteredTime": crate::now_rfc3339()});
             if attempts.is_empty() {
                 record(app, exec, &format!("{ty}StateEntered"), json!({"name": cur, "input": data.to_string()}));
-                crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "states", "op": "StateEntered", "target": cur, "type": ty, "status": 200,
+                crate::emit(app, json!({"ts": crate::now_rfc3339(), "service": "states", "op": "StateEntered", "target": cur, "type": ty, "status": 200,
                                         "execution": exec.rsplit(':').next()}));
             }
             let eff = path_or(&data, &sctx, st.get("InputPath").unwrap_or(&json!("$")))?;
@@ -816,7 +816,7 @@ pub async fn run(app: Arc<App>, exec: String) {
         let x = &s.execs[&exec];
         let m = &s.machines[&x.machine];
         let def: Value = serde_json::from_str(&m.def).unwrap_or_default();
-        let ctx = json!({"Execution": {"Id": exec, "Name": x.name, "Input": x.input, "StartTime": chrono::Utc::now().to_rfc3339()},
+        let ctx = json!({"Execution": {"Id": exec, "Name": x.name, "Input": x.input, "StartTime": crate::now_rfc3339()},
                          "StateMachine": {"Id": x.machine, "Name": m.name}});
         (def, x.input.clone(), ctx)
     };
@@ -839,7 +839,7 @@ pub async fn run(app: Arc<App>, exec: String) {
         }
         x.status
     };
-    crate::emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "states", "op": "ExecutionFinished",
+    crate::emit(&app, json!({"ts": crate::now_rfc3339(), "service": "states", "op": "ExecutionFinished",
         "target": exec.rsplit(':').next(), "status": if status == "SUCCEEDED" { 200 } else { 500 }, "result": status}));
 }
 

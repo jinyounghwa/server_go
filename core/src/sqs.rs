@@ -4,7 +4,7 @@ use md5::{Digest, Md5};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 // FIFO: MessageGroupId is required, a group with a message in flight is held back (strict per-group order),
@@ -40,9 +40,6 @@ pub struct Queues {
     q: BTreeMap<String, Queue>,
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
-}
 fn s<'a>(r: &'a Value, k: &str) -> Result<&'a str, ApiErr> {
     r[k].as_str().ok_or_else(|| err("MissingParameter", format!("{k} is required")))
 }
@@ -199,7 +196,7 @@ fn send(q: &mut Queue, e: &Value) -> Result<Value, ApiErr> {
         visible_at: Instant::now() + Duration::from_secs(delay),
         receipt: None,
         receives: 0,
-        sent: now_ms(),
+        sent: crate::now_ms() as u128,
         first: None,
     };
     let mut out = json!({"MessageId": m.id, "MD5OfMessageBody": m.md5});
@@ -233,7 +230,7 @@ fn call(qs: &mut Queues, op: &str, r: &Value, host: &str) -> Result<Value, ApiEr
                     .map(|(k, v)| (k.to_string(), v.to_string())),
             );
             attrs.insert("QueueArn".into(), format!("arn:aws:sqs:{}:{ACCOUNT}:{n}", *REGION));
-            attrs.insert("CreatedTimestamp".into(), (now_ms() / 1000).to_string());
+            attrs.insert("CreatedTimestamp".into(), (crate::now_ms() as u128 / 1000).to_string());
             attrs.extend(given);
             if attrs.get("FifoQueue").is_some_and(|v| v == "true") != n.ends_with(".fifo") {
                 return Err(err("InvalidParameterValue", "The name of a FIFO queue can only include alphanumeric characters, hyphens, or underscores, must end with .fifo suffix."));
@@ -335,7 +332,7 @@ fn call(qs: &mut Queues, op: &str, r: &Value, host: &str) -> Result<Value, ApiEr
                 m.visible_at = now + Duration::from_secs(vt);
                 let rh = uuid::Uuid::new_v4().to_string();
                 m.receipt = Some(rh.clone());
-                let first = *m.first.get_or_insert(now_ms());
+                let first = *m.first.get_or_insert(crate::now_ms() as u128);
                 let mut j = json!({"MessageId": m.id, "ReceiptHandle": rh, "MD5OfBody": m.md5, "Body": m.body});
                 let picked = pick_attrs(&m.mattrs, &r["MessageAttributeNames"]);
                 if let Ok((a, Some(md5), _)) = msg_attrs(&picked) {
@@ -500,7 +497,7 @@ impl Queues {
                     body, md5, visible_at: now, receipt: None,
                     mattrs: msg_attrs(&m["mattrs"]).map(|(a, ..)| a).unwrap_or_else(|_| json!({})),
                     receives: m["receives"].as_u64().unwrap_or(0),
-                    sent: m["sent"].as_u64().map_or_else(now_ms, |x| x as u128),
+                    sent: m["sent"].as_u64().map_or_else(|| crate::now_ms() as u128, |x| x as u128),
                     first: None,
                 }
             }).collect();

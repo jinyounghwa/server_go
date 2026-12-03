@@ -843,7 +843,7 @@ fn nested_create<'a>(app: &'a Arc<App>, parent: &'a str, logical: &'a str, p: &'
                 return Err("Nested stacks are limited to 5 levels (is the TemplateURL circular?)".into());
             }
             let id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:stack/{child}/{}", *REGION, uuid::Uuid::new_v4());
-            c.stacks.insert(child.clone(), Stack { id: id.clone(), status: "CREATE_IN_PROGRESS".into(), reason: String::new(), created: chrono::Utc::now().to_rfc3339(),
+            c.stacks.insert(child.clone(), Stack { id: id.clone(), status: "CREATE_IN_PROGRESS".into(), reason: String::new(), created: crate::now_rfc3339(),
                 template: body, params, outputs: vec![], exports: vec![], resources: vec![], events: vec![], parent: Some(pid), root: Some(root), depth,
                 change_sets: vec![], drifts: None });
             id
@@ -1249,10 +1249,10 @@ fn event(app: &App, stack: &str, logical: &str, ty: &str, phys: &str, status: &s
     let mut c = app.cfn.lock().unwrap();
     if let Some(st) = c.stacks.get_mut(stack) {
         st.events.push(json!({"StackId": st.id, "StackName": stack, "EventId": uuid::Uuid::new_v4().to_string(), "LogicalResourceId": logical,
-            "PhysicalResourceId": phys, "ResourceType": ty, "ResourceStatus": status, "ResourceStatusReason": reason, "Timestamp": chrono::Utc::now().to_rfc3339()}));
+            "PhysicalResourceId": phys, "ResourceType": ty, "ResourceStatus": status, "ResourceStatusReason": reason, "Timestamp": crate::now_rfc3339()}));
     }
     drop(c);
-    crate::emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "cloudformation", "op": "ResourceStatus", "target": format!("{stack}/{logical}"),
+    crate::emit(app, json!({"ts": crate::now_rfc3339(), "service": "cloudformation", "op": "ResourceStatus", "target": format!("{stack}/{logical}"),
         "result": status, "status": if status.contains("FAILED") { 500 } else { 200 }}));
 }
 fn set_status(app: &App, stack: &str, status: &str, reason: &str) {
@@ -1697,7 +1697,7 @@ impl Cfn {
                 let t = parse_sam(&body)?;
                 order(&t).map_err(|e| err("ValidationError", e))?;
                 let id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:stack/{n}/{}", *REGION, uuid::Uuid::new_v4());
-                self.stacks.insert(n.clone(), Stack { id: id.clone(), status: "CREATE_IN_PROGRESS".into(), reason: String::new(), created: chrono::Utc::now().to_rfc3339(),
+                self.stacks.insert(n.clone(), Stack { id: id.clone(), status: "CREATE_IN_PROGRESS".into(), reason: String::new(), created: crate::now_rfc3339(),
                     template: body, params: params(), outputs: vec![], exports: vec![], resources: vec![], events: vec![], parent: None, root: None, depth: 0,
                     change_sets: vec![], drifts: None });
                 (json!({ "StackId": id }), Some(Job::Deploy(n, false)))
@@ -1802,7 +1802,7 @@ impl Cfn {
                         .map(|(k, d)| change_res("Add", k, d["Type"].as_str().unwrap_or(""), None, None)).collect();
                     let id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:stack/{n}/{}", *REGION, uuid::Uuid::new_v4());
                     self.stacks.insert(n.clone(), Stack { id: id.clone(), status: "REVIEW_IN_PROGRESS".into(), reason: String::new(),
-                        created: chrono::Utc::now().to_rfc3339(), template: body.clone(), params: ps.clone(), outputs: vec![],
+                        created: crate::now_rfc3339(), template: body.clone(), params: ps.clone(), outputs: vec![],
                         exports: vec![], resources: vec![], events: vec![], parent: None, root: None, depth: 0,
                         change_sets: vec![], drifts: None });
                     (body, ps, id, changes)
@@ -1826,7 +1826,7 @@ impl Cfn {
                 let cs_id = format!("arn:aws:cloudformation:{}:{ACCOUNT}:changeSet/{name}/{}", *REGION, uuid::Uuid::new_v4());
                 let cs = ChangeSet { id: cs_id.clone(), name: name.clone(), status: "CREATE_COMPLETE".into(), reason: "Change set created".into(),
                     execution: if changes.is_empty() { "UNAVAILABLE".into() } else { "AVAILABLE".into() },
-                    template, params, ty, changes, created: chrono::Utc::now().to_rfc3339() };
+                    template, params, ty, changes, created: crate::now_rfc3339() };
                 let st = self.stacks.get_mut(&n).ok_or_else(|| err("ValidationError", format!("Stack with name {n} does not exist")))?;
                 if st.change_sets.iter().any(|c| c.name == name) {
                     return Err(err("ValidationError", format!("ChangeSet [{name}] already exists")));

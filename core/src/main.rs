@@ -127,6 +127,9 @@ pub fn epoch() -> f64 {
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
+pub fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
 pub fn rand_bytes(n: usize) -> Vec<u8> {
     (0..n.div_ceil(16)).flat_map(|_| *uuid::Uuid::new_v4().as_bytes()).take(n).collect()
 }
@@ -761,7 +764,7 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<std:
             };
             // Verification codes would be emailed; locally they are published as events.
             for (user, code) in codes {
-                emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "cognito-idp", "op": "CodeSent", "target": user, "code": code, "status": 200}));
+                emit(&app, json!({"ts": now_rfc3339(), "service": "cognito-idp", "op": "CodeSent", "target": user, "code": code, "status": 200}));
             }
             // PostConfirmation runs after the fact (best effort); PreTokenGeneration overrides claims and re-signs.
             let r = match r {
@@ -849,7 +852,7 @@ async fn handle(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<std:
     h.insert("x-amzn-requestid", rid.parse().unwrap());
     h.insert("x-amz-request-id", rid.parse().unwrap());
     let mut ev = json!({
-        "ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": service, "op": op,
+        "ts": now_rfc3339(), "request_id": rid, "service": service, "op": op,
         "status": resp.status().as_u16(), "ms": t0.elapsed().as_secs_f64() * 1000.0, "principal": principal.arn(),
     });
     if let Some((rule, e)) = &chaos {
@@ -915,7 +918,7 @@ fn service_gate(app: &Arc<App>, rid: &str, from: &str, target: &str, src: &str) 
         ("queue policy", "sqs:SendMessage", app.sqs.lock().unwrap().policy(target.rsplit(':').next().unwrap_or("")))
     };
     let Err(reason) = iam::service_may(doc.as_ref(), &format!("{from}.amazonaws.com"), action, target, src, *STRICT) else { return true };
-    emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": from, "op": "Deliver", "target": target, "status": 403,
+    emit(app, json!({"ts": now_rfc3339(), "request_id": rid, "service": from, "op": "Deliver", "target": target, "status": 403,
                      "auth": {"decision": "explicitDeny", "reason": reason, "enforced": true, "source": kind}}));
     false
 }
@@ -974,7 +977,7 @@ async fn api_destination_post(app: &Arc<App>, rid: &str, arn: &str, text: &str) 
     let status = http_post(&endpoint, &method, &hdrs, text)
         .await
         .map_err(|e| ("DESTINATION_DELIVERY_FAILED", e))?;
-    emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": "events", "op": "Deliver",
+    emit(app, json!({"ts": now_rfc3339(), "request_id": rid, "service": "events", "op": "Deliver",
         "target": arn, "protocol": "http", "status": status}));
     if (200..300).contains(&status) {
         Ok(status)
@@ -1019,7 +1022,7 @@ fn dispatch_eb_target(app: &Arc<App>, rid: &str, target: Value, payload: Value) 
             } else if arn.starts_with("arn:aws:sqs:") {
                 let q = arn.rsplit(':').next().unwrap_or("");
                 if app.sqs.lock().unwrap().deliver(q, text.clone(), &Value::Null, None, None) {
-                    emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": "events", "op": "Deliver", "target": arn, "protocol": "sqs", "status": 200}));
+                    emit(&app, json!({"ts": now_rfc3339(), "request_id": rid, "service": "events", "op": "Deliver", "target": arn, "protocol": "sqs", "status": 200}));
                     Ok(())
                 } else {
                     Err(("NO_SUCH_RESOURCE", format!("SQS queue {arn} does not exist")))
@@ -1056,7 +1059,7 @@ fn dispatch_eb_target(app: &Arc<App>, rid: &str, target: Value, payload: Value) 
                 "ERROR_MESSAGE": {"DataType": "String", "StringValue": last_err.1},
             });
             let ok = app.sqs.lock().unwrap().deliver(q, text, &attrs, None, None);
-            emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": "events", "op": "Deliver", "target": dlq_arn, "protocol": "sqs", "dlq": true, "status": if ok { 200 } else { 404 }}));
+            emit(&app, json!({"ts": now_rfc3339(), "request_id": rid, "service": "events", "op": "Deliver", "target": dlq_arn, "protocol": "sqs", "dlq": true, "status": if ok { 200 } else { 404 }}));
         }
     });
 }
@@ -1110,7 +1113,7 @@ fn deliver(app: &Arc<App>, rid: &str, d: &sns::Delivery, from: &str, src: &str) 
                     }
                 }
             }
-            emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": "sns", "op": "Deliver",
+            emit(&app, json!({"ts": now_rfc3339(), "request_id": rid, "service": "sns", "op": "Deliver",
                 "target": d.endpoint, "protocol": "http", "status": if ok { 200 } else { 502 }}));
         });
         return;
@@ -1129,7 +1132,7 @@ fn deliver(app: &Arc<App>, rid: &str, d: &sns::Delivery, from: &str, src: &str) 
         }
         _ => false, // ponytail: http/email/sms endpoints are not called
     };
-    emit(app, json!({"ts": chrono::Utc::now().to_rfc3339(), "request_id": rid, "service": from, "op": "Deliver",
+    emit(app, json!({"ts": now_rfc3339(), "request_id": rid, "service": from, "op": "Deliver",
                      "target": d.endpoint, "protocol": d.protocol, "status": if ok { 200 } else { 404 }}));
 }
 
@@ -1167,7 +1170,7 @@ async fn set_chaos(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) -> ax
     }
     let Ok(v) = serde_json::from_slice::<Value>(&body) else { return axum::http::StatusCode::BAD_REQUEST };
     *app.chaos.lock().unwrap() = v["rules"].as_array().cloned().unwrap_or_default();
-    emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "admin", "op": "SetChaos", "status": 200, "rules": v["rules"]}));
+    emit(&app, json!({"ts": now_rfc3339(), "service": "admin", "op": "SetChaos", "status": 200, "rules": v["rules"]}));
     axum::http::StatusCode::NO_CONTENT
 }
 
@@ -1284,7 +1287,7 @@ async fn state(State(app): State<Arc<App>>) -> Json<Value> {
 fn export_snapshot(app: &App) -> Value {
     json!({
         "version": 1,
-        "saved_at": chrono::Utc::now().to_rfc3339(),
+        "saved_at": now_rfc3339(),
         "services": {
             "dynamodb": app.ddb.lock().unwrap().snap_save(),
             "s3": app.s3.lock().unwrap().snap_save(),
@@ -1331,7 +1334,7 @@ async fn post_snapshot(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) -
         return Response::builder().status(400).body(Body::from("missing services object")).unwrap();
     }
     import_snapshot(&app, &snap);
-    emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "admin", "op": "SnapshotLoaded", "status": 200}));
+    emit(&app, json!({"ts": now_rfc3339(), "service": "admin", "op": "SnapshotLoaded", "status": 200}));
     Json(json!({"restored": true, "saved_at": snap["saved_at"]})).into_response()
 }
 
@@ -1365,7 +1368,7 @@ async fn sqlite_save(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) -> 
     let res = app.store.lock().unwrap().save_snapshot(&label, &snap);
     match res {
         Ok(id) => {
-            emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "sqlite", "op": "SnapshotSaved", "target": label, "status": 200}));
+            emit(&app, json!({"ts": now_rfc3339(), "service": "sqlite", "op": "SnapshotSaved", "target": label, "status": 200}));
             Json(json!({"id": id, "label": label, "saved_at": snap["saved_at"]})).into_response()
         }
         Err(e) => Response::builder().status(500).body(Body::from(e)).unwrap(),
@@ -1383,7 +1386,7 @@ async fn sqlite_restore(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) 
         Err(e) => return Response::builder().status(500).body(Body::from(e)).unwrap(),
     };
     import_snapshot(&app, &snap);
-    emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "admin", "op": "SnapshotLoaded", "status": 200}));
+    emit(&app, json!({"ts": now_rfc3339(), "service": "admin", "op": "SnapshotLoaded", "status": 200}));
     Json(json!({"restored": true, "saved_at": snap["saved_at"]})).into_response()
 }
 
@@ -1401,7 +1404,7 @@ async fn admin_sql(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) -> Re
     let res = app.store.lock().unwrap().query_readonly(sql, limit);
     match res {
         Ok(res) => {
-            emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "sqlite", "op": "SqlQuery", "status": 200}));
+            emit(&app, json!({"ts": now_rfc3339(), "service": "sqlite", "op": "SqlQuery", "status": 200}));
             Json(res).into_response()
         }
         Err(e) => Response::builder().status(400).body(Body::from(e)).unwrap(),
@@ -1460,7 +1463,7 @@ async fn reset(State(app): State<Arc<App>>, h: HeaderMap) -> axum::http::StatusC
         });
     }
     route53::serve_dns(app.clone());
-    let _ = app.events.send(json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "admin", "op": "Reset", "status": 200}).to_string());
+    let _ = app.events.send(json!({"ts": now_rfc3339(), "service": "admin", "op": "Reset", "status": 200}).to_string());
     axum::http::StatusCode::NO_CONTENT
 }
 
@@ -1470,7 +1473,7 @@ async fn api_invoke(State(app): State<Arc<App>>, method: Method, uri: Uri, heade
     let rest = uri.path().strip_prefix("/_api/").unwrap_or("");
     let (api, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
     let (status, hdrs, out, route) = apigw::invoke(&app, method.as_str(), api, &path, uri.query().unwrap_or(""), &headers, &body).await;
-    emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "apigateway", "op": "Invoke", "target": format!("{api} {route}"),
+    emit(&app, json!({"ts": now_rfc3339(), "service": "apigateway", "op": "Invoke", "target": format!("{api} {route}"),
         "path": format!("{method} {path}"), "status": status, "ms": t0.elapsed().as_secs_f64() * 1000.0}));
     let mut r = Response::builder().status(status);
     for (k, v) in hdrs {
@@ -1489,7 +1492,7 @@ async fn rest_api_invoke(State(app): State<Arc<App>>, method: Method, uri: Uri, 
         (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string(), format!("/{}", it.next().unwrap_or("")))
     };
     let (status, hdrs, out, route) = apigw::rest_invoke(&app, method.as_str(), &api, &stage, &path, uri.query().unwrap_or(""), &headers, &body).await;
-    emit(&app, json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "apigateway", "op": "Invoke (v1)", "target": format!("{api}/{stage} {route}"),
+    emit(&app, json!({"ts": now_rfc3339(), "service": "apigateway", "op": "Invoke (v1)", "target": format!("{api}/{stage} {route}"),
         "path": format!("{method} {path}"), "status": status, "ms": t0.elapsed().as_secs_f64() * 1000.0}));
     let mut r = Response::builder().status(status);
     for (k, v) in hdrs {
@@ -1653,7 +1656,7 @@ async fn shutdown_signal(app: Arc<App>) {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    let _ = app.events.send(json!({"ts": chrono::Utc::now().to_rfc3339(), "service": "admin", "op": "Shutdown", "status": 200}).to_string());
+    let _ = app.events.send(json!({"ts": now_rfc3339(), "service": "admin", "op": "Shutdown", "status": 200}).to_string());
     // Give SSE subscribers a brief moment to receive the Shutdown event before the listener closes.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     eprintln!("rocalcloud shutting down");
