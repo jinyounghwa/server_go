@@ -36,6 +36,15 @@
 - **로봇팔과 우분투 공유.** SO-ARM101 작업이 같은 우분투에서 돈다. 시작 전에 `ROBOT_PLAN.md` 1절 확인 명령을 돌리고, 학습·로봇 프로세스가 있으면 cargo 빌드·SDK 스위트·컨테이너 테스트를 미룬다. 로봇 학습 중에는 Ollama가 꺼져 있을 수 있다(에이전트 기능은 규칙 기반 폴백으로 동작해야 정상). 끄기에서 "Access denied" 문구가 나와도 `status`가 OFFLINE이면 꺼진 것이다.
 - **원격 pkill.** `pkill -f "target/[r]elease/rocalcloud$"` 형태로만 쓴다. 그냥 패턴을 쓰면 ssh 셸 자신이 죽는다. 출력을 파싱할 때는 `LC_ALL=C`를 붙인다(우분투 로케일이 한국어).
 
+### 작업 방식 (2026-12-03부터): Claude 설계·검토 + agy 코딩
+AGENTS.md 9절. 남은 일차를 아래처럼 나눈다. 🤖 = 명세를 써서 `tools/agy_task.sh`로 맡기고 검토, 🧠 = Claude가 직접, 📋 = 점검·릴리스(코딩 거의 없음).
+| 방식 | 일차 |
+|---|---|
+| 🤖 agy | 39 SFN 분산 Map·Wait, 40 DDB 테이블 변경·PartiQL, 41 S3 수명 주기·버전·CORS, 45 NACL·태그, 46 VPC 경로, 48 Kinesis fan-out, 52 문서·예제 대청소, 54 작은 한계 묶음, 55 S3 목록 토큰·XML, 56·57 JSONata, 63 Pipes, 64 SES 템플릿·수신 규칙, 66 CFN 롤백·교체 속성, 70 미지원 연산 전수 점검, 71 군살 감사 2차 |
+| 🧠 Claude | 42 사전 서명 POST(서명 정책), 43 IAM 경계·세션 정책, 47 ALB 연결 재사용, 49 KMS 키 정책·grant, 50 RDS·ElastiCache 복제본(Docker), 58·59 ECS(Docker), 60·61 Aurora(Docker), 65 AXFR·DNSSEC, 67~69 암호·SigV4a·TLS(새 크레이트) |
+| 📋 점검 | 44, 51, 53, 62, 72, 73, 74(문서 초안은 🤖 가능), 75 |
+🤖 일차라도 명세 중 보안 경계에 닿는 부분(SSRF·서명·인증)은 Claude가 직접 쓰거나 줄 단위로 검토한다.
+
 ### 보안 기본값 (절대 풀지 않음)
 - 모든 포트와 컨테이너는 `127.0.0.1`에만 연다.
 - `/_events`(SSE)에 CORS를 열지 않는다. 예외는 Pages 출처 하나뿐이고, 그 사본은 `town_view()` allowlist로 걸러진다.

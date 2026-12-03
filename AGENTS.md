@@ -176,3 +176,32 @@ aws-chunked 조각 서명·트레일러 서명·트레일러 체크섬 재계산
 IAM 조건 연산자는 String·Arn·Bool·Numeric·Date·IpAddress(+IfExists, ForAnyValue/ForAllValues)를 지원하지만 컨텍스트 키가 단일 값이라 다중 값 집합 시맨틱은 없음,
 ALB 리스너 규칙(path-pattern·host-header)은 요청마다 고르되 규칙이 있는 리스너는 `Connection: close`로 요청당 연결 하나, Query 프로토콜 구버전 SQS 미지원,
 ECS 태스크가 에뮬레이터를 부르려면 `BIND=0.0.0.0:4566` 필요, CloudFormation 교체 대상 자원의 롤백은 미지원(in-place 속성 업데이트·Export 가드는 지원). Lambda EventInvokeConfig는 한정자(`$LATEST`·버전·별칭)별 저장, Kinesis 매핑의 OnFailure 메시지는 배치 메타데이터(레코드 복제 아님). 세부는 각 파일의 `ponytail:` 주석.
+
+## 9. 작업 방식: Claude 설계·검토 + agy 코딩 (2026-12-03부터, 사용자 결정)
+
+코딩은 Antigravity CLI(`agy -p`, 헤드리스)에 맡기고, Claude Code는 **명세 작성 → 검토 → 우분투 검증 → 커밋·푸시**를 한다. Google Antigravity 약관 6조가 "다른 하네스에서 도구·하위 에이전트로 헤드리스 CLI를 부르는 것"을 허용한다(2026-12-03 확인). 금지: agy 로그인 토큰을 다른 프로그램에서 쓰기, 런타임 수정, 모델 중계기로 쓰기. agy에 보낸 코드는 Google이 저장·검토할 수 있으므로 **비밀(키·`.ubuntu_power.env` 등)은 명세에 넣지 않는다.**
+
+### 실행 (항상 `tools/agy_task.sh`로)
+```sh
+tools/agy_task.sh new  <name> spec.md   # ../server_go-agy-<name> worktree, 브랜치 agy/<name>
+# 검토: git -C ../server_go-agy-<name> diff → 우분투로 rsync → cargo test·rc_suite 두 모드
+tools/agy_task.sh fix  <name> msg.md    # 컴파일 오류·검토 의견을 같은 대화로 돌려보낸다(--conversation)
+git -C ../server_go-agy-<name> commit -am "..."   # 검토 통과 후 Claude가 커밋(본문에 "Coded by agy, reviewed by Claude")
+tools/agy_task.sh done <name>           # main으로 ff 병합, worktree 삭제 → git push
+```
+- 안전장치(실측 근거): `--mode accept-edits --sandbox`에서만 허용 목록이 적용된다. **모드를 빼면 목록에 없는 쓰기 명령(`touch`, `git tag`)도 묻지 않고 실행됐다.** 세션 `--settings`는 전역 허용 목록에 *더해질* 뿐이라, 전역 `~/.gemini/antigravity-cli/settings.json`도 읽기 전용 15개로 줄였다(원본 백업 `settings.json.bak-20261203`). 위임 설정 `tools/agy_delegate.json`은 읽기 전용 명령 + 작업 공간 밖 접근 금지.
+- agy는 맥에서 빌드·테스트를 못 한다(맥 경량화 원칙). 그래서 **컴파일 오류는 Claude가 우분투에서 받아 `fix`로 돌려보낸다.** 2~3회 안에 안 끝나면 Claude가 직접 고친다.
+
+### 맡길 일 / 맡기지 않을 일
+| agy에 맡김 (검토 비용이 낮음) | Claude가 직접 (검토 비용이 코딩보다 큼) |
+|---|---|
+| 동작이 AWS 문서로 정해진 연산 추가 + boto3 테스트 | 보안 경계(서명·정책·암호·SSRF·인증 우회), 새 크레이트 |
+| 기계적 리팩토링(공용 함수로 모으기, 이름 정리) — diff를 스크립트로 대조 가능 | Docker·우분투 실행을 반복하며 디버깅해야 하는 일(RDS·ECS·Aurora) |
+| 문서·숫자 동기화, 미지원 연산 목록 정리 | 릴리스·태그·점검일, 계획 변경, 사용자 결정이 필요한 일 |
+| 테스트 벡터가 있는 알고리즘(JSONata 평가기, cron 확장) | 비동기 네트워크 프록시(ALB 연결 재사용 등) |
+
+### 명세 쓰는 법 (짧고 검증 가능하게)
+1. 바꿀 파일·함수 범위, 2. 정확한 동작(AWS 오류 코드·와이어 키 포함), 3. 하지 말 것(빌드·커밋·새 크레이트·범위 밖 수정·서식 정리), 4. 추가할 테스트(`tests/sdk_test.py` 정상·오류 경로, 단위 테스트), 5. 보고 형식(파일별 변경, 남긴 것과 이유). AGENTS.md 규칙 중 해당하는 것(127.0.0.1, `ponytail:` 주석, 흉내 대신 명확한 거부)은 명세에 직접 적는다 — agy는 이 문서를 자동으로 읽지 않는다.
+
+### 검토 체크리스트
+diff가 명세 범위 안인지(범위 밖 줄 0) → 보안 기본값 유지 → 단위 테스트·경고 0 → `rc_suite.sh` 두 모드 통과·컨테이너 0 → 문서 숫자(AGENTS 1절·town.html) 갱신. 실측(시범, 2026-12-03): 14파일 61곳 치환을 agy가 2분 45초·약 9.1만 토큰에 했고, 범위 밖 변경 0줄, 테스트 전부 통과.

@@ -1,0 +1,4 @@
+{
+  "allowNonWorkspaceAccess": false,
+  "permissions": {"allow": ["command(ls)", "command(cat)", "command(head)", "command(tail)", "command(grep)", "command(rg)", "command(sed -n)", "command(wc)", "command(git status)", "command(git diff)", "command(git log)"]}
+}
