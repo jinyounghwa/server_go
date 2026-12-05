@@ -167,7 +167,7 @@ uv run --with boto3 --with "pyjwt[crypto]" --with pg8000 --with pymysql --with r
 3. (선택) SigV4a: ECDSA P-256 크레이트 추가가 필요하므로 사용자 요청이 있을 때만.
 4. 26일차(2026-12-20)부터 HANDOFF.md의 Lambda 레이어·웜 실행·컨테이너 이미지·Cognito MFA 등 계획을 따른다.
 
-5. **SO-ARM101 로봇팔(2026-12 도착)**: 같은 우분투를 쓴다. 계획·자원 공유 규칙은 `ROBOT_PLAN.md`(1절: Ollama와 학습 VRAM 동시 불가, 실물 조작 중 빌드 금지, 우분투 끄지 않음). 로봇 코드는 우분투 `~/work/projects/` 쪽이고 rocalcloud에는 넣지 않는다.
+5. **SO-ARM101 로봇팔(2026-12 도착)**: 같은 우분투를 쓴다. 계획·자원 공유 규칙은 `ROBOT_PLAN.md`(1절: Ollama와 학습 VRAM 동시 불가, 실물 조작 중 빌드 금지, 맡은 작업이 다 끝나면 우분투를 끈다 — 2026-12-06 사용자 지침). 로봇 코드는 우분투 `~/work/projects/` 쪽이고 rocalcloud에는 넣지 않는다.
 
 각 항목은 sdk_test.py에 정상·오류 경로 테스트를 같이 넣고, 끝나면 마을(`town.html`)·GUI·문서를 같이 갱신한다.
 큰 변경 뒤에는 4절 방법으로 우분투 전체 검증을 돌린다.
