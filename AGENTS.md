@@ -184,6 +184,7 @@ ECS 태스크가 에뮬레이터를 부르려면 `BIND=0.0.0.0:4566` 필요, Clo
 코딩은 Antigravity CLI(`agy -p`, 헤드리스)에 맡기고, Claude Code는 **명세 작성 → 검토 → 우분투 검증 → 커밋·푸시**를 한다. Google Antigravity 약관 6조가 "다른 하네스에서 도구·하위 에이전트로 헤드리스 CLI를 부르는 것"을 허용한다(2026-12-03 확인). 금지: agy 로그인 토큰을 다른 프로그램에서 쓰기, 런타임 수정, 모델 중계기로 쓰기. agy에 보낸 코드는 Google이 저장·검토할 수 있으므로 **비밀(키·`.ubuntu_power.env` 등)은 명세에 넣지 않는다.**
 
 ### 실행 (항상 `tools/agy_task.sh`로)
+- 로봇 저장소(so101)에서도 쓴다(2026-12-06 사용자): so101 에서 `AGY_SETTINGS=~/Documents/server_go/tools/agy_delegate.json bash ~/Documents/server_go/tools/agy_task.sh new <name> spec.md`. 실물 로봇·모터 설정을 건드리는 코드는 Claude 가 우분투에서 `--sim` 으로 먼저 검증하고, 실행은 Claude 가 한다. 규칙·실측은 so101 `GUIDE.md` 10절.
 ```sh
 tools/agy_task.sh new  <name> spec.md   # ../server_go-agy-<name> worktree, 브랜치 agy/<name>
 # 검토: git -C ../server_go-agy-<name> diff → 우분투로 rsync → cargo test·rc_suite 두 모드
