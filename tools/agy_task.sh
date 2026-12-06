@@ -7,7 +7,7 @@
 #       + tools/agy_delegate.json(읽기 전용 명령만, 작업 공간 밖 접근 금지). 빌드·테스트·커밋·푸시는 agy가 하지 않는다.
 set -euo pipefail
 ROOT=$(git rev-parse --show-toplevel)
-SETTINGS="$ROOT/tools/agy_delegate.json"
+SETTINGS="${AGY_SETTINGS:-$ROOT/tools/agy_delegate.json}"  # 다른 저장소(so101)에서 쓸 때는 server_go 의 것을 가리킨다
 cmd=${1:-}; name=${2:-}
 [ -n "$cmd" ] && [ -n "$name" ] || { sed -n 2,5p "$0"; exit 2; }
 WT="$(dirname "$ROOT")/$(basename "$ROOT")-agy-$name"
