@@ -37,6 +37,8 @@ case $cmd in
   new)
     spec=$3
     git worktree add -q "$WT" -b "agy/$name"
+    # 참고 자료(사진·기록)는 AGY_INPUT 폴더를 worktree 의 _agy_input/ 로 복사 — agy 는 작업 공간 밖을 못 읽는다
+    [ -n "${AGY_INPUT:-}" ] && cp -R "$AGY_INPUT" "$WT/_agy_input"
     run "$spec" ;;
   fix)
     conv=$(cat "$(git -C "$WT" rev-parse --git-dir)/agy_conversation")
